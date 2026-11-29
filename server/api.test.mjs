@@ -2269,9 +2269,9 @@ await check('the PDF carries the figures, not placeholders', async () => {
   const text = invoicePdfBytes.toString('latin1');
   matches(text, /TAX INVOICE/, 'the document title');
   matches(text, /MV\/2026\/0000/, 'the invoice number');
-  matches(text, /Maintenance charges/, 'the line label');
+  matches(text, /CAM CHARGES/, 'the line label');
   // The society has no GSTIN, and the document says so rather than printing one.
-  matches(text, /No registration or GSTIN on record/, 'the absence, stated');
+  matches(text, /GSTIN: not on record/, 'the absence, stated');
   matches(text, /DEMONSTRATION DATA/, 'the demo-mode warning');
 });
 
@@ -5353,6 +5353,161 @@ await check('with conversion mode "approval" a payment queues the tax invoice; t
   // Back to the default, so nothing after this changes.
   psql(`DELETE FROM society_settings WHERE society_id = '${oFixture.societyId}' AND key = 'billing.conversionMode';`);
   equal((await oTreasurer.get('/api/tax-invoice-requests')).body.mode, 'immediate', 'and switched back');
+});
+
+suite('tax invoice in the association format: B2B or B2C, GST above the exemption only, one gapless series');
+
+let grossC = 0;
+await check('a month\'s tax invoices are issued for every flat at once, numbered MVRA/TI/<year>/001 with no gap, B2B only where the owner has a GSTIN, GST only above the exemption', async () => {
+  const withGstin = oFlat('C-301');     // 1,620 sq ft: 7,290 a month
+  const withoutGstin = oFlat('B-201');  // 1,340 sq ft: 6,030 a month
+  const underLimit = oFlat('A-102');    //   985 sq ft: 4,432.50 a month
+  const GSTIN_C = '19AAACI1681G1ZM';
+
+  // Known areas, so the three bills straddle the exemption whatever the import made of them.
+  psql(`UPDATE flats SET billing_area_sqft = 1620 WHERE id = '${withGstin.id}';
+        UPDATE flats SET billing_area_sqft = 1340 WHERE id = '${withoutGstin.id}';
+        UPDATE flats SET billing_area_sqft = 985 WHERE id = '${underLimit.id}';`);
+  equal((await oSecretary.put('/api/settings/billing.invoicePrefix', { value: 'MVRA/TI' })).status, 200, 'the series prefix');
+  equal((await oSecretary.put('/api/settings/billing.conversionMode', { value: 'on-release' })).status, 200, 'issue on release');
+  equal((await oManager.post(`/api/flats/${withGstin.id}/contact`, { gstin: GSTIN_C })).status, 200, 'one owner has a GSTIN');
+
+  const flats = [withGstin, withoutGstin, underLimit];
+  const run = await oManager.post('/api/billing/run', { period: 'Aug 2026', issuedOn: '2026-08-05', flatIds: flats.map(f => f.id) });
+  equal(run.status, 201, `run ${JSON.stringify(run.body).slice(0, 200)}`);
+  equal(run.body.issued.length, 3, `three billed; skipped: ${JSON.stringify(run.body.skipped)}`);
+  const netOf = (f) => run.body.issued.find(i => i.flatNo === f.flatNo).net;
+  truthy(netOf(underLimit) < netOf(withoutGstin) && netOf(withoutGstin) < netOf(withGstin), 'the bills are in size order');
+  // GST on at 18%, the exemption set just above the smallest bill, signed off.
+  const thresholdRupees = Math.floor(netOf(underLimit) / 100) + 1;
+  equal((await oSecretary.put('/api/settings/gst.treatment', { value: { chargeGst: true, ratePercent: 18, memberThresholdRupees: thresholdRupees } })).status, 200, 'GST set');
+  equal((await oTreasurer.post('/api/settings/gst.treatment/approve', { on: '2026-08-01' })).status, 200, 'and signed off');
+  const docOf = (f) => run.body.issued.find(i => i.flatNo === f.flatNo);
+  for (const f of flats) equal((await oTreasurer.post(`/api/billing/documents/${docOf(f).documentId}/approve`, { on: '2026-08-05' })).status, 200, `${f.flatNo} approved`);
+
+  // Release one by hand: in "on release" mode its tax invoice comes with it.
+  const first = await oTreasurer.post(`/api/billing/documents/${docOf(withGstin).documentId}/release`, { channel: 'in-app' });
+  equal(first.status, 200, 'released');
+  matches(first.body.taxInvoiceNo, /^MVRA\/TI\/\d{4}-\d{2}\/001$/, 'its tax invoice was issued with the release, first in the series');
+
+  // Release the other two, then press Generate for the month: only those still waiting are issued.
+  for (const f of [withoutGstin, underLimit]) {
+    const r = await oTreasurer.post(`/api/billing/documents/${docOf(f).documentId}/release`, { channel: 'in-app' });
+    equal(r.status, 200, `${f.flatNo} released`);
+  }
+  // Two were issued with their release; make one waiting again is not possible, so the button finds nothing left.
+  const month = (await oTreasurer.get('/api/billing/periods/Aug%202026/tax-invoices')).body;
+  equal(month.counts.issued, 3, 'all three are issued');
+  equal(month.counts.waiting, 0, 'nothing is left waiting');
+  const numbers = month.rows.map(r => r.taxInvoiceNo).sort();
+  equal(numbers.map(n => n.slice(-3)).join(','), '001,002,003', 'one series, no gap');
+  equal(new Set(numbers.map(n => n.slice(0, -3))).size, 1, 'under one financial year');
+  const typeOf = (f) => month.rows.find(r => r.flatNo === f.flatNo).invoiceType;
+  equal(typeOf(withGstin), 'B2B', 'GSTIN: B2B');
+  equal(typeOf(withoutGstin), 'B2C', 'no GSTIN: B2C');
+
+  // The ledger and the GST register agree with that.
+  const reg = (f) => psql(`SELECT supply_type || '|' || COALESCE(counterparty_gstin, '') || '|' || COALESCE(sac_code, '') || '|' || taxable_value || '|' || cgst || '|' || sgst
+    FROM gst_register g JOIN billing_documents d ON d.id = g.document_id WHERE d.id = '${docOf(f).documentId}';`).out;
+  const net = (f) => Number(psql(`SELECT COALESCE(SUM(amount), 0) FROM billing_document_lines WHERE document_id = '${docOf(f).documentId}';`).out);
+  const gross = (f) => Number(psql(`SELECT gross FROM billing_documents WHERE id = '${docOf(f).documentId}';`).out);
+  const [type1, gstin1, sac1, taxable1, cgst1, sgst1] = reg(withGstin).split('|');
+  equal(`${type1}|${gstin1}|${sac1}`, `B2B|${GSTIN_C}|998599`, 'B2B row: the GSTIN and the SAC');
+  equal(Number(cgst1), Math.round(Number(taxable1) * 0.09), 'CGST is 9% of the taxable value');
+  equal(sgst1, cgst1, 'and SGST is the same half');
+  equal(gross(withGstin), net(withGstin) + 2 * Number(cgst1), 'gross is the bill plus both halves');
+  const [type2, gstin2, sac2, taxable2, cgst2] = reg(withoutGstin).split('|');
+  equal(`${type2}|${gstin2}|${sac2}`, 'B2C||998599', 'B2C row: no GSTIN');
+  equal(Number(cgst2), Math.round(Number(taxable2) * 0.09), 'with GST, being above the exemption');
+  equal(reg(underLimit), '', 'no register row under the exemption: no GST');
+  equal(gross(underLimit), net(underLimit), 'under the exemption: just the bill');
+  grossC = gross(withGstin);
+
+  // The PDFs, in the association's layout.
+  const pdfOf = async (f) => Buffer.from(await (await fetch(`${base}/api/billing/documents/${docOf(f).documentId}/pdf`, {
+    headers: { Cookie: [...oTreasurer.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ') } })).arrayBuffer()).toString('latin1');
+  const b2b = await pdfOf(withGstin);
+  matches(b2b, /Invoice Type: B2B/, 'B2B printed');
+  matches(b2b, new RegExp(`GSTIN: ${GSTIN_C}`), 'the owner GSTIN under BILL TO');
+  matches(b2b, /Reference PI: .+ dated \d\d\.\d\d\.\d{4}/, 'the proforma it came from');
+  matches(b2b, /CGST @ 9%/, 'CGST');
+  matches(b2b, /SGST @ 9%/, 'SGST');
+  matches(b2b, /998599 \| 18%/, 'HSN and rate');
+  matches(b2b, /CAM CHARGES/, 'the line');
+  matches(b2b, /Amount in Words .{1,2}Current Invoice/, 'the amount in words');
+  matches(b2b, /Authorised Signatory/, 'the signatory');
+  const b2c = await pdfOf(withoutGstin);
+  matches(b2c, /Invoice Type: B2C/, 'B2C printed');
+  const none = await pdfOf(underLimit);
+  matches(none, /Invoice Type: B2C/, 'B2C');
+  matches(none, /Not applicable/, 'no GST shown');
+  matches(none, /within the exemption limit of INR [\d,]+\.00/, 'and why');
+  truthy(!/CGST @/.test(none), 'no CGST line');
+
+  // Issuing e-mails nobody; Send is the office's step.
+  equal(oCount(`SELECT count(*) FROM audit_log WHERE society_id = '${oFixture.societyId}' AND action = 'tax-invoice.email' AND subject_id IN
+    (${flats.map(f => `'${docOf(f).documentId}'`).join(',')});`), 0, 'nothing was e-mailed by issuing');
+  const sent = await oTreasurer.post('/api/billing/periods/Aug%202026/send-tax-invoices', {});
+  equal(sent.status, 200, 'send');
+  equal(sent.body.attempted, 3, 'all three were tried');
+  equal(oCount(`SELECT count(*) FROM audit_log WHERE society_id = '${oFixture.societyId}' AND action = 'tax-invoice.email';`) >= 3, true, 'each attempt is on the audit trail');
+  equal((await oManager.post('/api/billing/periods/Aug%202026/generate-tax-invoices', {})).status, 403, 'a manager cannot generate');
+});
+
+await check('the Generate button issues what is waiting, in order, and a second press issues nothing', async () => {
+  // A fresh month, released with the setting back on "payment": nothing is issued until the button.
+  equal((await oSecretary.put('/api/settings/billing.conversionMode', { value: 'immediate' })).status, 200, 'back to payment');
+  const flats = [oFlat('C-301'), oFlat('B-201'), oFlat('A-102')];
+  const run = await oManager.post('/api/billing/run', { period: 'Sep 2026', issuedOn: '2026-09-05', flatIds: flats.map(f => f.id) });
+  equal(run.status, 201, `run ${JSON.stringify(run.body).slice(0, 200)}`);
+  for (const i of run.body.issued) {
+    equal((await oTreasurer.post(`/api/billing/documents/${i.documentId}/approve`, { on: '2026-09-05' })).status, 200, 'approved');
+    const r = await oTreasurer.post(`/api/billing/documents/${i.documentId}/release`, { channel: 'in-app' });
+    truthy(r.body.taxInvoiceNo === undefined, 'released without a tax invoice in this mode');
+  }
+  const before = (await oTreasurer.get('/api/billing/periods/Sep%202026/tax-invoices')).body;
+  equal(before.counts.waiting, 3, 'three waiting');
+  const done = await oTreasurer.post('/api/billing/periods/Sep%202026/generate-tax-invoices', {});
+  equal(done.status, 200, 'generated');
+  equal(done.body.issued, 3, 'all three issued');
+  const after = (await oTreasurer.get('/api/billing/periods/Sep%202026/tax-invoices')).body;
+  equal(after.rows.map(r => r.taxInvoiceNo.slice(-3)).sort().join(','), '004,005,006', 'the series carries on from August');
+  const again = await oTreasurer.post('/api/billing/periods/Sep%202026/generate-tax-invoices', {});
+  equal(again.body.issued, 0, 'a second press issues nothing');
+  equal(again.body.alreadyIssued, 3, 'and says so');
+});
+
+await check('an issued tax invoice cannot be changed, its stored PDF cannot be altered or deleted, and a legacy prefix keeps its own numbering', async () => {
+  const id = psql(`SELECT d.id FROM billing_documents d JOIN flats f ON f.id = d.flat_id WHERE d.society_id = '${oFixture.societyId}' AND d.period = 'Aug 2026' AND f.flat_no = 'C-301';`).out;
+  const attempt = (sql) => psql(sql);
+  let r = attempt(`UPDATE billing_documents SET gross = gross + 100 WHERE id = '${id}';`);
+  equal(r.ok, false, 'the amount cannot be edited');
+  matches(r.out, /cannot be changed; correct it with a credit or debit note/, 'and the database says how to correct it');
+  equal(attempt(`UPDATE billing_documents SET tax_invoice_no = 'X/1' WHERE id = '${id}';`).ok, false, 'nor the number');
+  equal(attempt(`UPDATE billing_documents SET due_on = due_on + 1 WHERE id = '${id}';`).ok, false, 'nor the due date');
+  equal(attempt(`UPDATE billing_documents SET state = 'released' WHERE id = '${id}';`).ok, false, 'nor can it go back to a proforma');
+  equal(attempt(`UPDATE billing_document_lines SET amount = amount + 1 WHERE document_id = '${id}';`).ok, false, 'nor its lines');
+  equal(attempt(`DELETE FROM billing_document_lines WHERE document_id = '${id}';`).ok, false, 'nor delete them');
+  equal(attempt(`UPDATE generated_documents SET render_payload = '{}'::jsonb WHERE document_id = '${id}' AND kind = 'tax-invoice';`).ok, false, 'the stored copy cannot be rewritten');
+  equal(attempt(`DELETE FROM generated_documents WHERE document_id = '${id}' AND kind = 'tax-invoice';`).ok, false, 'or deleted');
+  equal(psql(`SELECT count(*) FROM generated_documents WHERE document_id = '${id}' AND kind = 'tax-invoice';`).out, '1', 'exactly one stored copy, made when it was issued');
+  // The correction path still works: a credit note, not an edit.
+  const note = await oTreasurer.post(`/api/billing/documents/${id}/notes`, {
+    kind: 'credit', amountPaise: 10_000, reason: 'Test correction', on: '2026-12-01', withTax: false,
+  });
+  equal(note.status, 201, `a credit note is the way to correct it ${JSON.stringify(note.body).slice(0, 160)}`);
+  equal(Number(psql(`SELECT gross FROM billing_documents WHERE id = '${id}';`).out), grossC, 'and the invoice itself is untouched');
+});
+
+await check('the series stem: a prefix with a slash gives MVRA/TI/2026-27, one without keeps the earlier style', async () => {
+  const { taxInvoiceSeries } = await import('../.server-build/server/src/posting.js');
+  equal(JSON.stringify(taxInvoiceSeries('MVRA/TI', 2026)), JSON.stringify({ stem: 'MVRA/TI/2026-27', pad: 3 }), 'new style');
+  equal(JSON.stringify(taxInvoiceSeries('MVRA/TI', 2099)), JSON.stringify({ stem: 'MVRA/TI/2099-00', pad: 3 }), 'century rollover');
+  equal(JSON.stringify(taxInvoiceSeries('MV', 2026)), JSON.stringify({ stem: 'MV/2026', pad: 5 }), 'earlier style unchanged');
+  // Put the society back as the later suites expect.
+  for (const key of ['billing.conversionMode', 'billing.invoicePrefix', 'gst.treatment']) {
+    psql(`DELETE FROM society_settings WHERE society_id = '${oFixture.societyId}' AND key = '${key}';`);
+  }
 });
 
 suite('consistency');

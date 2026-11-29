@@ -40,6 +40,7 @@ import {
 import { formatRupees, percentOf } from '../../src/accounting/money';
 import { ownerMailSql } from './contactEmails';
 import { emailTaxInvoice } from './taxInvoiceMail';
+import { issueForPeriod, issueTaxInvoice } from './taxInvoiceIssue';
 import { alignDueDatesOnRelease, listDocuments, migrationApplied, runBilling } from './billing';
 import { cancellationCreditNote, generateDocument } from './documents';
 import { allocateNumber, lockFlatBalance } from './series';
@@ -1021,7 +1022,28 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       };
     });
 
-    return ok({ id: ctx.params.id, state: 'released', ...result });
+    // In "on release" mode the tax invoice is issued with the release. Its own
+    // transaction: a refusal (an unsigned GST treatment) never undoes the release.
+    let taxInvoiceNo: string | null = null;
+    let taxInvoiceNote: string | null = null;
+    if ((await conversionMode(pool, principal.societyId)) === 'on-release') {
+      try {
+        taxInvoiceNo = (await issueTaxInvoice(pool, {
+          societyId: principal.societyId, documentId: ctx.params.id, on: isoDateInIndia(), because: 'manual',
+          postedBy: principal.userId, postedByLabel: principal.email, requestId: ctx.requestId,
+        })).taxInvoiceNo;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'failed';
+        // Already issued is not a problem; anything else is told.
+        if (!/already a tax invoice/.test(message)) taxInvoiceNote = `Released, but the tax invoice was not issued: ${message}`;
+      }
+    }
+
+    return ok({
+      id: ctx.params.id, state: 'released', ...result,
+      ...(taxInvoiceNo === null ? {} : { taxInvoiceNo }),
+      ...(taxInvoiceNote === null ? {} : { taxInvoiceNote }),
+    });
   });
 
   // --- tax invoices waiting for the treasurer (conversion mode "approval") ---
@@ -1130,6 +1152,103 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     }
     const done = results.filter(r => r.ok === true).length;
     return ok({ approved: done, failed: results.length - done, results });
+  });
+
+  // --- a month's tax invoices: look, generate for everyone, send --------------
+
+  const periodOf = (raw: string): string => {
+    const period = canonicalPeriod(raw);
+    if (period === null) throw badRequest(`"${raw}" is not a period such as "Oct 2026".`);
+    return period;
+  };
+
+  const periodTaxInvoices = route('GET', '/api/billing/periods/:period/tax-invoices', async (ctx) => {
+    const principal = who(ctx);
+    if (!hasPermission(principal, 'billing.convert') && !hasPermission(principal, 'billing.release')) requirePermission(principal, 'billing.convert');
+    const period = periodOf(ctx.params.period);
+    const rows = await pool.query<{
+      id: string; flat_no: string; state: string; proforma_no: string; tax_invoice_no: string | null;
+      gross: string; owner: string | null; owner_gstin: string | null; sent: string; last_outcome: string | null;
+    }>(
+      `SELECT d.id, f.flat_no, d.state, d.proforma_no, d.tax_invoice_no, d.gross::text,
+              (SELECT o.full_name FROM flat_ownership fo JOIN owners o ON o.id = fo.owner_id
+                WHERE fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL LIMIT 1) AS owner,
+              ${(await migrationApplied(pool, '016_owner_gstin.sql'))
+                ? `(SELECT o.gstin FROM flat_ownership fo JOIN owners o ON o.id = fo.owner_id
+                    WHERE fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL LIMIT 1)`
+                : 'NULL::text'} AS owner_gstin,
+              (SELECT count(*) FROM audit_log a WHERE a.society_id = d.society_id AND a.subject_id = d.id::text
+                  AND a.action = 'tax-invoice.email' AND a.detail->>'outcome' = 'sent')::text AS sent,
+              (SELECT a.detail->>'outcome' FROM audit_log a WHERE a.society_id = d.society_id AND a.subject_id = d.id::text
+                  AND a.action = 'tax-invoice.email' ORDER BY a.at DESC LIMIT 1) AS last_outcome
+         FROM billing_documents d JOIN flats f ON f.id = d.flat_id
+        WHERE d.society_id = $1 AND d.period = $2 AND d.opening_batch_id IS NULL AND d.state <> 'cancelled'
+        ORDER BY f.flat_no`,
+      [principal.societyId, period],
+    );
+    const gst = await gstTreatment(pool, principal.societyId);
+    const shaped = rows.rows.map(r => ({
+      documentId: r.id, flatNo: r.flat_no, owner: r.owner, state: r.state, proformaNo: r.proforma_no,
+      taxInvoiceNo: r.tax_invoice_no, grossPaise: Number(r.gross),
+      invoiceType: r.owner_gstin !== null && r.owner_gstin.trim() !== '' ? 'B2B' : 'B2C',
+      emailed: Number(r.sent) > 0, lastEmail: r.last_outcome,
+    }));
+    return ok({
+      period,
+      mode: await conversionMode(pool, principal.societyId),
+      gst: { chargeGst: gst.chargeGst, approved: gst.approved },
+      counts: {
+        total: shaped.length,
+        waiting: shaped.filter(r => r.state === 'released').length,
+        notReleased: shaped.filter(r => r.state === 'draft' || r.state === 'approved').length,
+        issued: shaped.filter(r => r.state === 'tax-invoice').length,
+        emailed: shaped.filter(r => r.state === 'tax-invoice' && r.emailed).length,
+      },
+      rows: shaped,
+    });
+  });
+
+  const generatePeriodTaxInvoices = route('POST', '/api/billing/periods/:period/generate-tax-invoices', async (ctx) => {
+    const principal = need(ctx, 'billing.convert');
+    const input = ctx.body(v.object({ on: v.isoDate().optional() }));
+    const period = periodOf(ctx.params.period);
+    const gst = await gstTreatment(pool, principal.societyId);
+    if (gst.chargeGst && !gst.approved) {
+      throw conflict('The GST treatment has not been signed off, so no tax invoice can be issued yet. Approve it in Settings first.');
+    }
+    const result = await issueForPeriod(pool, {
+      societyId: principal.societyId, period, on: input.on ?? isoDateInIndia(),
+      postedBy: principal.userId, postedByLabel: principal.email, requestId: ctx.requestId,
+    });
+    return ok(result);
+  });
+
+  const sendPeriodTaxInvoices = route('POST', '/api/billing/periods/:period/send-tax-invoices', async (ctx) => {
+    const principal = who(ctx);
+    if (!hasPermission(principal, 'billing.release') && !hasPermission(principal, 'billing.convert')) requirePermission(principal, 'billing.release');
+    const input = ctx.body(v.object({ limit: v.int({ min: 1, max: 40 }).optional() }));
+    const period = periodOf(ctx.params.period);
+    // Only invoices that have not gone out. One that failed or was blocked is
+    // tried again on the next press (after the address is fixed or unblocked);
+    // one with no e-mail address at all is in-app only and is not retried.
+    const pending = await pool.query<{ id: string }>(
+      `SELECT d.id FROM billing_documents d JOIN flats f ON f.id = d.flat_id
+        WHERE d.society_id = $1 AND d.period = $2 AND d.state = 'tax-invoice' AND d.opening_batch_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.society_id = d.society_id AND a.subject_id = d.id::text
+                           AND a.action = 'tax-invoice.email' AND a.detail->>'outcome' IN ('sent', 'in-app'))
+        ORDER BY f.flat_no`,
+      [principal.societyId, period],
+    );
+    const batch = pending.rows.slice(0, input.limit ?? 25);
+    const results: Array<{ documentId: string; outcome: string; note: string }> = [];
+    for (const row of batch) {
+      const mailed = await emailTaxInvoice(pool, deps.email, {
+        societyId: principal.societyId, documentId: row.id, userId: principal.userId,
+        userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(),
+      });
+      results.push({ documentId: row.id, outcome: mailed.outcome, note: mailed.note });
+    }
+    return ok({ attempted: results.length, remaining: pending.rows.length - results.length, results });
   });
 
   /** Sends an issued tax invoice again (after an address was corrected or unblocked). */
@@ -3109,6 +3228,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     listRates, addRate, approveRate,
     billingRun, listBillingDocuments, approveDocument, releaseDocument, convertDocument,
     taxInvoiceQueue, approveTaxInvoices, resendTaxInvoice,
+    periodTaxInvoices, generatePeriodTaxInvoices, sendPeriodTaxInvoices,
     cancelDocument, cancelUnsentPeriod,
     recordPayment, importPayments, listPayments, reversePayment,
     listReceiptRequests, requestReceipt, decideReceiptRequest, documentDispatches,

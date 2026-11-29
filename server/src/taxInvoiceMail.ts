@@ -42,10 +42,10 @@ export async function emailTaxInvoice(
     const generated = await generateDocument(tx, {
       societyId: input.societyId, kind: 'tax-invoice', documentId: input.documentId, asAt: input.today, reprint: true,
     });
-    return { doc, pdf: generated.pdf };
+    return { doc, pdf: generated.pdf, againstPayment: (generated.payload as { payment?: unknown }).payment !== undefined };
   });
   if (prepared === null) return { outcome: 'failed', note: 'That document is not an issued tax invoice.' };
-  const { doc, pdf } = prepared;
+  const { doc, pdf, againstPayment } = prepared;
   const no = doc.tax_invoice_no as string;
 
   let outcome: MailOutcome;
@@ -78,7 +78,7 @@ export async function emailTaxInvoice(
           subject: `Tax invoice ${no} — unit ${doc.flat_no}, ${doc.period}`,
           text:
             `Dear member,\n\nPlease find attached tax invoice ${no} for unit ${doc.flat_no}, ` +
-            `maintenance for ${doc.period}, issued against your payment.\n` +
+            `maintenance for ${doc.period}${againstPayment ? ', issued against your payment' : ''}.\n` +
             `Invoice value: INR ${(Number(doc.gross) / 100).toFixed(2)}.\n\n` +
             'Kindly quote the invoice number in any correspondence.',
           attachments: [{ filename: `${no.replace(/[^A-Za-z0-9.-]/g, '-')}.pdf`, contentType: 'application/pdf', body: pdf }],

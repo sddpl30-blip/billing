@@ -424,6 +424,36 @@ export function financialYearStart(isoDate: string): number {
   return month >= 4 ? year : year - 1;
 }
 
+/**
+ * The stem and zero-padding of the tax invoice series for a financial year.
+ *
+ * A prefix with a slash ("MVRA/TI") is the single gapless series the
+ * association asked for: MVRA/TI/2026-27/001, one run for the financial year.
+ * A prefix without one keeps the earlier PREFIX/2026/00001 numbering, so a
+ * society that has already issued invoices is not renumbered underneath them.
+ */
+export function taxInvoiceSeries(prefix: string, fyStart: number): { stem: string; pad: number } {
+  if (prefix.includes('/')) {
+    return { stem: `${prefix}/${fyStart}-${String((fyStart + 1) % 100).padStart(2, '0')}`, pad: 3 };
+  }
+  return { stem: `${prefix}/${fyStart}`, pad: 5 };
+}
+
+/** The GSTIN of the flat's current owner, when migration 016 is applied and one is on record. */
+export async function currentOwnerGstin(tx: Queryable, flatId: string): Promise<string | null> {
+  const applied = await tx.query<{ version: string }>(
+    `SELECT version FROM schema_migrations WHERE version = '016_owner_gstin.sql'`,
+  );
+  if (applied.rows.length === 0) return null;
+  const found = await tx.query<{ gstin: string | null }>(
+    `SELECT o.gstin FROM flat_ownership fo JOIN owners o ON o.id = fo.owner_id
+      WHERE fo.flat_id = $1 AND fo.role = 'owner' AND fo.held_until IS NULL LIMIT 1`,
+    [flatId],
+  );
+  const gstin = found.rows[0]?.gstin ?? null;
+  return gstin === null || gstin.trim() === '' ? null : gstin.trim();
+}
+
 /** The maintenance charge for a flat, from the engine's `areaCharge`. */
 export function computeMaintenance(
   flat: { flatNo: string; billingAreaSqFt: number; areaBasis: AreaBasis },
@@ -513,7 +543,9 @@ export async function convertToTaxInvoice(
   // 00001 every 1 January, three months into the year a return covers, and an
   // invoice dated February 2027 sat in a "2027" series alongside nothing else
   // from its own financial year.
-  const year = String(financialYearStart(input.on));
+  const fyStart = financialYearStart(input.on);
+  const year = String(fyStart);
+  const series = taxInvoiceSeries(input.invoicePrefix, fyStart);
   // Locked for this society and year, so two conversions cannot take the same
   // number. Gapless numbering is the requirement — a tax invoice series with
   // 00007 missing is a question from an auditor — so this serialises rather
@@ -527,10 +559,10 @@ export async function convertToTaxInvoice(
                   NULLIF(regexp_replace(tax_invoice_no, '^.*/', ''), '')::int
                 ), 0) + 1 AS next
            FROM billing_documents
-          WHERE society_id = $1 AND tax_invoice_no LIKE $2`,
-        [input.societyId, `${input.invoicePrefix}/${year}/%`],
+          WHERE society_id = $1 AND tax_invoice_no LIKE $2 AND opening_batch_id IS NULL`,
+        [input.societyId, `${series.stem}/%`],
       );
-      return `${input.invoicePrefix}/${year}/${String(sequence.rows[0].next).padStart(5, '0')}`;
+      return `${series.stem}/${String(sequence.rows[0].next).padStart(series.pad, '0')}`;
     },
   );
 
@@ -586,17 +618,19 @@ export async function convertToTaxInvoice(
     [taxInvoiceNo, input.on, input.because, entryId, gross, tax.total, input.documentId],
   );
 
-  // The GST register, which GSTR-1 is built from. B2C unless the member has
-  // supplied a GSTIN, which this schema does not yet capture per flat.
+  // The GST register, which GSTR-1 is built from. B2B where the owner has a
+  // GSTIN on record, B2C otherwise.
   if (tax.total > 0) {
+    const ownerGstin = await currentOwnerGstin(tx, doc.flat_id);
     await tx.query(
       `INSERT INTO gst_register
          (society_id, document_id, tax_period, invoice_no, invoice_date, counterparty,
-          supply_type, taxable_value, cgst, sgst, rate_bps)
-       VALUES ($1,$2,$3,$4,$5,$6,'B2C',$7,$8,$9,$10)`,
+          counterparty_gstin, supply_type, sac_code, taxable_value, cgst, sgst, rate_bps)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'998599',$9,$10,$11,$12)`,
       [
         input.societyId, input.documentId, input.on.slice(0, 7), taxInvoiceNo,
-        input.on, doc.flat_no, tax.taxableValue, tax.cgst, tax.sgst,
+        input.on, doc.flat_no, ownerGstin, ownerGstin === null ? 'B2C' : 'B2B',
+        tax.taxableValue, tax.cgst, tax.sgst,
         Math.round(input.gst.ratePercent * 100),
       ],
     );

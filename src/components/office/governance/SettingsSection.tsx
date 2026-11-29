@@ -24,7 +24,7 @@ const KNOWN: Record<string, { label: string; treatment: boolean; help: string }>
     label: 'Sinking fund through income', treatment: true,
     help: 'When on, fund contributions are credited to income and appropriated later instead of to the fund directly. While on and unapproved, nothing that credits a fund can be posted.',
   },
-  'billing.invoicePrefix': { label: 'Invoice prefix', treatment: false, help: '2–12 capital letters, digits or hyphens. Anything else falls back to INV.' },
+  'billing.invoicePrefix': { label: 'Invoice prefix', treatment: false, help: 'Capital letters, digits, hyphens and slashes. With a slash, one gapless series runs for the financial year: "MVRA/TI" numbers the invoices MVRA/TI/2026-27/001, 002 and so on. Without a slash the earlier PREFIX/2026/00001 style is kept. Anything else falls back to INV.' },
   'billing.dueDays': { label: 'Days to pay', treatment: false, help: 'Whole days from the invoice date, 0–90, as the committee fixed them. A live society cannot bill until this is entered and approved.' },
   'billing.sinkingFundPercent': { label: 'Sinking fund share (%)', treatment: false, help: 'Percentage of maintenance, 0–100, as the AGM fixed it. A live society cannot bill until this is entered and approved.' },
   'billing.arrearsLabelDate': {
@@ -32,8 +32,8 @@ const KNOWN: Record<string, { label: string; treatment: boolean; help: string }>
     help: 'The date opening dues read "Arrears upto …" on every screen, report, PDF and e-mail. A label only: the opening balances, their postings, amounts and due dates do not change. Takes effect as soon as it is saved; bills already sent keep the label they went with.',
   },
   'billing.conversionMode': {
-    label: 'Tax invoice on payment', treatment: false,
-    help: '"immediate": a payment turns the proforma into a tax invoice at once (as before). "approval": the payment waits as a request in the treasurer\'s Tax invoices queue; the tax invoice is numbered, posted and e-mailed only when the treasurer approves. Takes effect when saved. GST is worked out on the whole invoice at conversion in both modes.',
+    label: 'When tax invoices are issued', treatment: false,
+    help: '"immediate": a payment turns the proforma into a tax invoice at once (as before). "approval": the payment waits as a request in the treasurer\'s Tax invoices queue; the tax invoice is numbered, posted and e-mailed only when the treasurer approves. "on release": the month\'s tax invoices are issued for every flat when the bills are released (or with the Generate button in Tax invoices), and are e-mailed only when you press Send. Takes effect when saved. GST is worked out on the whole invoice at conversion in every mode.',
   },
   'billing.dayOfMonth': { label: 'Billing day of month', treatment: false, help: 'The day of the month the monthly run is scheduled for.' },
 };
@@ -91,7 +91,11 @@ function describe(key: string, value: unknown): string {
       : 'No GST charged';
   }
   if (key === ARREARS_LABEL) return typeof value === 'string' ? arrearsLabel(value) : 'Not set';
-  if (key === CONVERSION_MODE) return value === 'approval' ? 'approval: the treasurer approves each tax invoice' : 'immediate: a payment issues the tax invoice at once';
+  if (key === CONVERSION_MODE) {
+    return value === 'approval' ? 'approval: the treasurer approves each tax invoice'
+      : value === 'on-release' ? 'on release: the month\'s tax invoices are issued for every flat with the bills'
+      : 'immediate: a payment issues the tax invoice at once';
+  }
   if (key === FUNDS_THROUGH_INCOME) {
     return value === true ? 'On — contributions credited to income' : 'Off — contributions credited to the fund';
   }
@@ -286,7 +290,7 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
     if (settingKey === FUNDS_THROUGH_INCOME) return flag;
     if (settingKey === 'billing.invoicePrefix') return text.trim();
     if (settingKey === CONVERSION_MODE) {
-      if (text !== 'immediate' && text !== 'approval') throw new Error('Choose immediate or approval.');
+      if (text !== 'immediate' && text !== 'approval' && text !== 'on-release') throw new Error('Choose immediate, approval or on release.');
       return text;
     }
     if (settingKey === ARREARS_LABEL) {
@@ -386,6 +390,7 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
               <select id="gov-setting-value" data-autofocus className={inputClass} value={text} onChange={e => setText(e.target.value)}>
                 <option value="immediate">immediate (as before)</option>
                 <option value="approval">approval (treasurer approves, then e-mailed)</option>
+                <option value="on-release">on release (all flats' tax invoices when the month's bills are released)</option>
               </select>
             )
             : <input id="gov-setting-value" data-autofocus className={inputClass} type={settingKey === ARREARS_LABEL ? 'date' : 'text'} value={text} onChange={e => setText(e.target.value)} />}

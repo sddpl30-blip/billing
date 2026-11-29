@@ -209,7 +209,10 @@ export async function fundTreatment(tx: Queryable, societyId: string): Promise<b
 export async function invoicePrefix(tx: Queryable, societyId: string): Promise<string> {
   const row = await readOne(tx, societyId, SETTING_KEYS.INVOICE_PREFIX);
   const value = row?.value;
-  if (typeof value === 'string' && /^[A-Z0-9-]{2,12}$/.test(value)) return value;
+  // A slash is allowed so the prefix can carry the series: "MVRA/TI" numbers an
+  // invoice MVRA/TI/2026-27/001. A prefix without one keeps the earlier
+  // PREFIX/2026/00001 numbering, so nothing already issued changes.
+  if (typeof value === 'string' && /^[A-Z0-9][A-Z0-9/-]{1,19}$/.test(value) && !value.includes('//') && !value.endsWith('/')) return value;
   // 'INV' rather than something society-specific: a prefix appears on a tax
   // invoice, and guessing an abbreviation of the association's name would put
   // an invented identifier on a legal document.
@@ -229,15 +232,19 @@ export async function arrearsLabelDate(tx: Queryable, societyId: string): Promis
 }
 
 /**
- * What a payment does to the proforma it settles: 'immediate' (the tax invoice
- * is issued and posted at once, as before) or 'approval' (a request waits in
- * the treasurer's queue and nothing is issued until it is approved). Read
- * without a sign-off, since it is the committee's working procedure rather
- * than a tax figure; 'immediate' until someone chooses otherwise.
+ * When a tax invoice is issued. 'immediate': a payment turns the proforma into
+ * a tax invoice at once. 'approval': a payment queues a request and nothing is
+ * issued until the treasurer approves it. 'on-release': the month's tax
+ * invoices are issued for every flat when the bills are released (or with the
+ * Generate button), and a payment then finds the invoice already there.
+ * Read without a sign-off, since it is the committee's working procedure
+ * rather than a tax figure; 'immediate' until someone chooses otherwise.
  */
-export async function conversionMode(tx: Queryable, societyId: string): Promise<'immediate' | 'approval'> {
+export type ConversionMode = 'immediate' | 'approval' | 'on-release';
+
+export async function conversionMode(tx: Queryable, societyId: string): Promise<ConversionMode> {
   const row = await readOne(tx, societyId, SETTING_KEYS.CONVERSION_MODE);
-  return row?.value === 'approval' ? 'approval' : 'immediate';
+  return row?.value === 'approval' ? 'approval' : row?.value === 'on-release' ? 'on-release' : 'immediate';
 }
 
 export async function dueDays(tx: Queryable, societyId: string): Promise<number> {
