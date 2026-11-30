@@ -654,3 +654,26 @@ export function approveTaxInvoices(client: ApiClient, ids: string[]): Promise<Ta
 export function resendTaxInvoice(client: ApiClient, documentId: string): Promise<{ email: string; note: string }> {
   return client.post(`/api/billing/documents/${encodeURIComponent(documentId)}/resend-tax-invoice`, {});
 }
+
+// --- the demo resident for the payment gateway review --------------------------
+
+export interface DemoResidentState {
+  readonly exists: boolean;
+  readonly active: boolean;
+  readonly email: string | null;
+  readonly proformaNo: string | null;
+  readonly billPaise: number | null;
+  readonly billState: string | null;
+}
+
+export function getDemoResident(client: ApiClient): Promise<DemoResidentState> {
+  return client.get('/api/admin/demo-resident');
+}
+
+export function makeDemoResident(client: ApiClient, email: string): Promise<{ created: boolean; state: DemoResidentState }> {
+  return client.post('/api/admin/demo-resident', { email });
+}
+
+export function switchOffDemoResident(client: ApiClient): Promise<{ changed: boolean; state: DemoResidentState }> {
+  return client.post('/api/admin/demo-resident/switch-off', {});
+}

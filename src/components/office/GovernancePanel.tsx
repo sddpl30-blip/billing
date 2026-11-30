@@ -24,8 +24,9 @@ import { NoticesSection } from './governance/NoticesSection';
 import { ReceiptsSection } from './governance/ReceiptsSection';
 import { TaxInvoicesSection } from './governance/TaxInvoicesSection';
 import { BulkEmailSection } from './governance/BulkEmailSection';
+import { DemoResidentSection } from './governance/DemoResidentSection';
 
-type TabKey = 'rates' | 'settings' | 'periods' | 'corrections' | 'receipts' | 'taxinv' | 'maillog' | 'users' | 'flats' | 'opening' | 'profile' | 'helpdesk' | 'notices' | 'email' | 'password';
+type TabKey = 'rates' | 'settings' | 'periods' | 'corrections' | 'receipts' | 'taxinv' | 'maillog' | 'users' | 'flats' | 'opening' | 'profile' | 'helpdesk' | 'notices' | 'email' | 'demo' | 'password';
 
 interface Tab {
   readonly key: TabKey;
@@ -49,6 +50,7 @@ const TABS: readonly Tab[] = [
   { key: 'helpdesk', label: 'Helpdesk', anyOf: ['ticket.assign', 'ticket.resolve'] },
   { key: 'notices', label: 'Notices', anyOf: ['notice.send'] },
   { key: 'email', label: 'E-mail residents', anyOf: ['notice.send'] },
+  { key: 'demo', label: 'Demo resident (ICICI)', anyOf: ['member.manage'] },
   { key: 'password', label: 'My password', anyOf: [] },
 ];
 
@@ -97,6 +99,7 @@ export default function GovernancePanel({ ctx }: { ctx: OfficeContext }) {
         {current.key === 'helpdesk' && <HelpdeskSection ctx={ctx} />}
         {current.key === 'notices' && <NoticesSection ctx={ctx} />}
         {current.key === 'email' && <BulkEmailSection ctx={ctx} />}
+        {current.key === 'demo' && <DemoResidentSection ctx={ctx} />}
         {current.key === 'password' && <MyPasswordSection ctx={ctx} />}
       </div>
     </div>

@@ -5355,6 +5355,49 @@ await check('with conversion mode "approval" a payment queues the tax invoice; t
   equal((await oTreasurer.get('/api/tax-invoice-requests')).body.mode, 'immediate', 'and switched back');
 });
 
+suite('demo resident for the payment gateway review');
+
+await check('one button makes DEMO-1 with an INR 100 bill that stays out of the books, cannot be paid or invoiced, and can be switched off', async () => {
+  const before = (await oManager.get('/api/admin/demo-resident')).body;
+  equal(before.exists, false, 'none yet');
+  equal((await oTreasurer.post('/api/admin/demo-resident', { email: `demo-x@${oDomain}` })).status, 403, 'only those who manage members');
+  const taken = await oManager.post('/api/admin/demo-resident', { email: `treasurer@${oDomain}` });
+  equal(taken.status, 400, 'a real account\'s address is refused');
+  const postingsBefore = oCount(`SELECT count(*) FROM journal_postings WHERE society_id = '${oFixture.societyId}';`);
+
+  const email = `icici-demo-${oStamp}@${oDomain}`;
+  const made = await oManager.post('/api/admin/demo-resident', { email });
+  equal(made.status, 200, `made ${JSON.stringify(made.body).slice(0, 200)}`);
+  equal(made.body.created, true, 'the bill was made');
+  equal(made.body.state.active, true, 'and it is on');
+  equal(made.body.state.email, email, 'with the demo e-mail');
+  const bill = psql(`SELECT d.period || '|' || d.gross || '|' || d.due_on || '|' || d.state || '|' || COALESCE(f.billing_area_sqft::text, 'no area')
+    FROM billing_documents d JOIN flats f ON f.id = d.flat_id WHERE f.society_id = '${oFixture.societyId}' AND f.flat_no = 'DEMO-1' AND d.state <> 'cancelled';`).out;
+  equal(bill, 'Mar 2026|10000|2099-12-31|released|no area', 'INR 100, due 2099, a month before the portal, the flat without an area');
+  equal(oCount(`SELECT count(*) FROM journal_postings WHERE society_id = '${oFixture.societyId}';`), postingsBefore, 'nothing posted to the books');
+  equal(psql(`SELECT count(*) FROM users u JOIN user_roles r ON r.user_id = u.id WHERE u.email = '${email}' AND r.role = 'resident' AND u.password_hash IS NULL;`).out, '1', 'a resident login by code only');
+  equal((await oManager.post('/api/admin/demo-resident', { email })).body.created, false, 'pressing again makes nothing new');
+
+  const demoFlat = psql(`SELECT id FROM flats WHERE society_id = '${oFixture.societyId}' AND flat_no = 'DEMO-1';`).out;
+  const docId = psql(`SELECT id FROM billing_documents WHERE flat_id = '${demoFlat}' AND state = 'released';`).out;
+  const pay = await oManager.post('/api/payments', { flatId: demoFlat, amountPaise: 10_000, receivedOn: '2026-11-30', method: 'upi', instrumentRef: 'DEMO' },
+    { 'Idempotency-Key': `demo-pay-${oStamp}` });
+  equal(pay.status, 400, 'no payment can be recorded against it');
+  const conv = await oTreasurer.post(`/api/billing/documents/${docId}/convert`, { on: '2026-11-30', because: 'manual' });
+  equal(conv.status, 409, 'and it never becomes a tax invoice');
+  const run = await oManager.post('/api/billing/run', { period: 'Jan 2027', issuedOn: '2027-01-01', flatIds: [demoFlat] });
+  truthy(/DEMO-1|no billing area|area/i.test(JSON.stringify(run.body)), `monthly billing skips it (${JSON.stringify(run.body).slice(0, 160)})`);
+  equal(oCount(`SELECT count(*) FROM billing_documents WHERE flat_id = '${demoFlat}' AND period = 'Jan 2027';`), 0, 'no bill made for it');
+
+  const off = await oManager.post('/api/admin/demo-resident/switch-off', {});
+  equal(off.status, 200, 'switched off');
+  equal(off.body.state.active, false, 'the login is off');
+  equal(psql(`SELECT state FROM billing_documents WHERE id = '${docId}';`).out, 'cancelled', 'the bill is cancelled');
+  equal(psql(`SELECT is_active::text FROM users WHERE email = '${email}';`).out, 'false', 'the account is off');
+  equal(oCount(`SELECT count(*) FROM audit_log WHERE society_id = '${oFixture.societyId}' AND action IN ('demo.create', 'demo.remove');`) >= 3, true, 'on the audit trail');
+  equal(oCount(`SELECT count(*) FROM journal_postings WHERE society_id = '${oFixture.societyId}';`), postingsBefore, 'still nothing in the books');
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {
