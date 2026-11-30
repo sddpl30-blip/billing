@@ -40,6 +40,7 @@ import {
 import { formatRupees, percentOf } from '../../src/accounting/money';
 import { ownerMailSql } from './contactEmails';
 import { emailTaxInvoice } from './taxInvoiceMail';
+import { htmlWithPayButton, payLink } from './residentPay';
 import { alignDueDatesOnRelease, listDocuments, migrationApplied, runBilling } from './billing';
 import { cancellationCreditNote, generateDocument } from './documents';
 import { allocateNumber, lockFlatBalance } from './series';
@@ -975,16 +976,20 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
               asAt: isoDateInIndia(), reprint: aligned === null,
             });
             const dueText = doc.due_on;
+            const link = payLink(deps.config.allowedOrigin, ctx.params.id);
+            const text =
+              `Dear member,\n\nPlease find attached proforma invoice ${doc.proforma_no} for unit ` +
+              `${doc.flat_no}, maintenance for ${doc.period}.\n` +
+              `Amount: INR ${(Number(doc.gross) / 100).toFixed(2)} (plus any previous outstanding shown on the invoice).\n` +
+              (dueText === null ? '' : `Please pay by ${dueText}.\n`) +
+              `Pay online (UPI, amount filled in): ${link}\n` +
+              'Kindly quote the PI number and unit number in the payment narration.\n\n' +
+              'This is a proforma invoice. A tax invoice is issued on payment or on the due date.';
             const sent = await deps.email.send({
               to: doc.owner_email,
               subject: `Proforma invoice ${doc.proforma_no} — unit ${doc.flat_no}, ${doc.period}`,
-              text:
-                `Dear member,\n\nPlease find attached proforma invoice ${doc.proforma_no} for unit ` +
-                `${doc.flat_no}, maintenance for ${doc.period}.\n` +
-                `Amount: INR ${(Number(doc.gross) / 100).toFixed(2)} (plus any previous outstanding shown on the invoice).\n` +
-                (dueText === null ? '' : `Please pay by ${dueText}.\n`) +
-                'Kindly quote the PI number and unit number in the payment narration.\n\n' +
-                'This is a proforma invoice. A tax invoice is issued on payment or on the due date.',
+              text,
+              html: htmlWithPayButton(text, link),
               attachments: [{
                 filename: `${doc.proforma_no.replace(/[^A-Za-z0-9.-]/g, '-')}.pdf`,
                 contentType: 'application/pdf',

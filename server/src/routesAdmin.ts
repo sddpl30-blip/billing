@@ -799,7 +799,7 @@ export function createAdminRoutes(deps: AdminRouteDependencies): RouteDefinition
   const removeDemoResident = route('POST', '/api/admin/demo-resident/switch-off', async (ctx) => {
     const principal = need(ctx, 'member.manage');
     const result = await pool.transaction(async (tx) => {
-      const done = await switchOffDemoResident(tx, principal.societyId);
+      const done = await switchOffDemoResident(tx, principal.societyId, today());
       await audit(tx, {
         societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
         action: 'demo.remove', subjectTable: 'flats', subjectId: 'DEMO-1', detail: done, requestId: ctx.requestId,

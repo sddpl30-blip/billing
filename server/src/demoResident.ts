@@ -121,7 +121,7 @@ export async function createDemoResident(
   return { created: true };
 }
 
-export async function switchOffDemoResident(tx: Queryable, societyId: string): Promise<{ changed: boolean }> {
+export async function switchOffDemoResident(tx: Queryable, societyId: string, today: string): Promise<{ changed: boolean }> {
   const flat = await tx.query<{ id: string }>('SELECT id FROM flats WHERE society_id = $1 AND flat_no = $2', [societyId, DEMO_FLAT_NO]);
   const flatId = flat.rows[0]?.id;
   if (flatId === undefined) return { changed: false };
@@ -138,6 +138,10 @@ export async function switchOffDemoResident(tx: Queryable, societyId: string): P
     `UPDATE users SET is_active = false WHERE owner_id IN (SELECT owner_id FROM flat_ownership WHERE flat_id = $1)`,
     [flatId],
   );
-  await tx.query(`UPDATE flat_ownership SET held_until = current_date WHERE flat_id = $1 AND held_until IS NULL`, [flatId]);
+  // India's date, as the ownership was started with; never before its start.
+  await tx.query(
+    `UPDATE flat_ownership SET held_until = GREATEST(held_from, $2::date) WHERE flat_id = $1 AND held_until IS NULL`,
+    [flatId, today],
+  );
   return { changed: true };
 }
