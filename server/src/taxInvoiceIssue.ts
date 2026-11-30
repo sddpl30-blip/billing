@@ -82,6 +82,8 @@ export async function issueForPeriod(
        FROM billing_documents d JOIN flats f ON f.id = d.flat_id
       WHERE d.society_id = $1 AND d.period = $2 AND d.opening_batch_id IS NULL
         AND d.state IN ('released', 'tax-invoice')
+        -- The ICICI demo flat (docs/neon/demo-1-live.sql) never gets a tax invoice.
+        AND f.flat_no <> 'DEMO-1'
       ORDER BY f.flat_no`,
     [input.societyId, input.period],
   );
