@@ -65,7 +65,7 @@ export default function GovernancePanel({ ctx }: { ctx: OfficeContext }) {
 
   return (
     <div className="space-y-4">
-      <div role="tablist" aria-label="Approvals and admin" className="flex gap-1 overflow-x-auto pb-1 -mx-1 px-1">
+      <div role="tablist" aria-label="Approvals and admin" className="flex flex-wrap gap-1 pb-1">
         {offered.map(t => (
           <button
             key={t.key}
