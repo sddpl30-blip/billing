@@ -76,6 +76,7 @@ import { ScheduledRelease } from './components/ScheduledRelease';
 import { CancelUnsentProformas } from './components/CancelUnsentProformas';
 import { lazyWithRetry, SlowLoading } from './lazyWithRetry';
 import { BulkPaymentsUpload } from './components/BulkPaymentsUpload';
+import { ResidentPay } from './components/ResidentPay';
 import { NoticeBoard } from './components/NoticeBoard';
 import { isoDateInIndia, periodLabel } from './accounting/clock';
 import { billPeriodLabel, billTitle, isOpeningDocument, openingLineLabel } from './accounting/billLabel';
@@ -1969,6 +1970,7 @@ export default function App() {
               {/* -------------------- HOME TAB -------------------- */}
               {activeTab === 'home' && (
                 <div className="space-y-6 max-w-7xl mx-auto animate-scale-up">
+                  {onServer && booksSource.client !== null && currentRole === 'Resident' && <ResidentPay client={booksSource.client} onError={m => triggerToast(m, 'error')} />}
                   {onServer && booksSource.client !== null && <NoticeBoard client={booksSource.client} />}
                   <div className="flex justify-between items-end">
                     <div>
@@ -3348,6 +3350,7 @@ export default function App() {
              ========================================= */}
           {activeTab === 'home' && (
             <div className="space-y-4">
+              {onServer && booksSource.client !== null && currentRole === 'Resident' && <ResidentPay client={booksSource.client} onError={m => triggerToast(m, 'error')} />}
               {onServer && booksSource.client !== null && <NoticeBoard client={booksSource.client} limit={3} />}
                         {/* Resident profile greetings banner */}
               {currentRole === 'Resident' && (

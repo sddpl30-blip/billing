@@ -20,6 +20,12 @@ export interface EmailMessage {
   readonly to: string;
   readonly subject: string;
   readonly text: string;
+  /**
+   * The same message as HTML, for a "Pay online" button. Sent where the
+   * provider supports it (Brevo); everywhere else the text, which carries the
+   * same link, is what arrives.
+   */
+  readonly html?: string;
   /** Attachment bytes, for an invoice or a receipt. */
   readonly attachments?: ReadonlyArray<{ filename: string; contentType: string; body: Buffer }>;
 }

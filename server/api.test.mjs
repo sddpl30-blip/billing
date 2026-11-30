@@ -5398,6 +5398,76 @@ await check('one button makes DEMO-1 with an INR 100 bill that stays out of the 
   equal(oCount(`SELECT count(*) FROM journal_postings WHERE society_id = '${oFixture.societyId}';`), postingsBefore, 'still nothing in the books');
 });
 
+suite('resident pay screen: dues, UPI, "I have paid", reminders');
+
+await check('the resident sees what they owe, reports a UPI payment, is told not to pay again, and sees it confirmed once the office records it', async () => {
+  const r = await resident.get('/api/pay');
+  equal(r.status, 200, `pay ${JSON.stringify(r.body).slice(0, 200)}`);
+  equal(r.body.flatNo, 'B-204', 'their own flat');
+  const sum = r.body.items.reduce((a, i) => a + i.amountPaise, 0);
+  equal(r.body.duePaise, Math.max(0, sum - r.body.advancePaise), 'dues are the bills less any advance');
+  equal(r.body.pending, null, 'nothing reported yet');
+
+  const other = fixture.flats.find(f => f.flatNo === 'A-101');
+  equal((await resident.get(`/api/pay?flatId=${other.id}`)).status, 403, 'not another flat');
+
+  const reported = await resident.post('/api/pay/report', { amountPaise: 50_000, reference: '431234567890' });
+  equal(reported.status, 200, `report ${JSON.stringify(reported.body).slice(0, 200)}`);
+  matches(reported.body.ticketNo, /^TKT-/, 'a Billing query for the office');
+  equal(reported.body.state.pending.amountPaise, 50_000, 'with the amount');
+  equal(reported.body.state.pending.reference, '431234567890', 'and the UPI reference');
+  const again = await resident.post('/api/pay/report', { amountPaise: 50_000 });
+  equal(again.status, 409, 'a second report is refused');
+  matches(again.body.message, /do not pay again/i, 'and says so');
+  const ticket = psql(`SELECT category || '|' || state FROM tickets WHERE ticket_no = '${reported.body.ticketNo}' AND society_id = '${fixture.societyId}';`).out;
+  equal(ticket, 'billing|open', 'it is in the helpdesk');
+
+  // The office records the receipt: the report is then confirmed.
+  const b204 = fixture.flats.find(f => f.flatNo === 'B-204');
+  const paid = await manager.post('/api/payments', {
+    flatId: b204.id, amountPaise: 50_000, receivedOn: '2026-12-01', method: 'upi', instrumentRef: '431234567890',
+  }, { 'Idempotency-Key': `resident-pay-${stamp}` });
+  equal(paid.status, 201, `receipt ${JSON.stringify(paid.body).slice(0, 200)}`);
+  const after = (await resident.get('/api/pay')).body;
+  equal(after.pending, null, 'confirmed once the receipt is recorded');
+  equal(after.lastReceipt.amountPaise, 50_000, 'and the receipt is shown');
+});
+
+await check('the bill e-mail link and button open the bill; a reminder goes once, a few days before the due date, only when switched on', async () => {
+  const { payLink, htmlWithPayButton } = await import('../.server-build/server/src/residentPay.js');
+  const { sendDueReminders } = await import('../.server-build/server/src/reminders.js');
+  const { isoDateInIndia } = await import('../.server-build/src/accounting/clock.js');
+  equal(payLink('https://portal.example/', 'abc'), 'https://portal.example/?pay=abc', 'the link');
+  matches(htmlWithPayButton('Hello <you>\n\nBye', 'https://x/?pay=1'), /href="https:\/\/x\/\?pay=1"[^>]*>Pay online<\/a>.*Hello &lt;you&gt;/s, 'a button, the text escaped');
+
+  const sent = [];
+  const fake = { name: 'fake', delivers: true, async send(m) { sent.push(m); return { provider: 'fake', providerMessageId: String(sent.length) }; } };
+  const pool = new PgPool(connectionFromEnv(process.env));
+  try {
+    const today = isoDateInIndia();
+    const doc = psql(`SELECT d.id FROM billing_documents d JOIN flats f ON f.id = d.flat_id
+      WHERE d.society_id = '${fixture.societyId}' AND d.state = 'released' AND d.opening_batch_id IS NULL
+      ORDER BY d.issued_on LIMIT 1;`).out;
+    truthy(doc !== '', 'a released bill to remind about');
+    const moved = psql(`UPDATE billing_documents SET issued_on = '${today}'::date, due_on = '${today}'::date + 3 WHERE id = '${doc}';`);
+    equal(moved.ok, true, `its due date set three days out ${moved.out}`);
+    await sendDueReminders(pool, fake, { today, origin: 'https://portal.example' });
+    equal(sent.filter(m => m.text.includes(`?pay=${doc}`)).length, 0, 'off by default: nothing sent');
+    psql(`INSERT INTO society_settings (society_id, key, value) VALUES ('${fixture.societyId}', 'billing.reminderDaysBefore', '3'::jsonb)
+          ON CONFLICT (society_id, key) DO UPDATE SET value = EXCLUDED.value;`);
+    await sendDueReminders(pool, fake, { today, origin: 'https://portal.example' });
+    const mine = sent.filter(m => m.text.includes(`?pay=${doc}`));
+    equal(mine.length, 1, 'switched on: one reminder');
+    matches(mine[0].subject, /^Reminder: maintenance due on/, 'the subject');
+    matches(mine[0].html, />Pay online</, 'with the button');
+    await sendDueReminders(pool, fake, { today, origin: 'https://portal.example' });
+    equal(sent.filter(m => m.text.includes(`?pay=${doc}`)).length, 1, 'never twice for one bill');
+  } finally {
+    psql(`DELETE FROM society_settings WHERE society_id = '${fixture.societyId}' AND key = 'billing.reminderDaysBefore';`);
+    await pool.end();
+  }
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {

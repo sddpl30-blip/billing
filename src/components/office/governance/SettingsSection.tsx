@@ -35,6 +35,10 @@ const KNOWN: Record<string, { label: string; treatment: boolean; help: string }>
     label: 'Tax invoice on payment', treatment: false,
     help: '"immediate": a payment turns the proforma into a tax invoice at once (as before). "approval": the payment waits as a request in the treasurer\'s Tax invoices queue; the tax invoice is numbered, posted and e-mailed only when the treasurer approves. Takes effect when saved. GST is worked out on the whole invoice at conversion in both modes.',
   },
+  'billing.reminderDaysBefore': {
+    label: 'Reminder before due date (days)', treatment: false,
+    help: 'Owners of unpaid bills are e-mailed a reminder, with a Pay online button, this many days before the due date (1 to 15). Each bill is reminded once. Leave unset for no reminders. Takes effect when saved.',
+  },
   'billing.dayOfMonth': { label: 'Billing day of month', treatment: false, help: 'The day of the month the monthly run is scheduled for.' },
 };
 
@@ -72,10 +76,14 @@ function gstExample(opts: { ratePercent: number; thresholdRupees: number; sinkin
 const PAYMENT_TERMS = ['billing.dueDays', 'billing.sinkingFundPercent'];
 const ARREARS_LABEL = 'billing.arrearsLabelDate';
 const CONVERSION_MODE = 'billing.conversionMode';
+const REMINDER_DAYS = 'billing.reminderDaysBefore';
 /** Working settings: they take effect when saved and carry no sign-off. */
-const NO_SIGN_OFF = [ARREARS_LABEL, CONVERSION_MODE];
+const NO_SIGN_OFF = [ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS];
 
 function describe(key: string, value: unknown): string {
+  if (key === REMINDER_DAYS) {
+    return typeof value === 'number' ? `${value} day${value === 1 ? '' : 's'} before the due date` : 'Off: no reminder e-mails';
+  }
   if (PAYMENT_TERMS.includes(key) && (value === undefined || value === null)) {
     return 'Pending verification — the committee\'s figure has not been entered';
   }
@@ -116,7 +124,7 @@ export function SettingsSection({ ctx }: { ctx: OfficeContext }) {
   // The two treatments are always listed: absent is a real state with a
   // meaning (no GST; fund credited directly) that someone may need to change.
   const rows: Array<Setting | { key: string; missing: true }> = [
-    ...[GST, FUNDS_THROUGH_INCOME, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE]
+    ...[GST, FUNDS_THROUGH_INCOME, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS]
       .filter(k => !stored.some(s => s.key === k))
       .map(k => ({ key: k, missing: true as const })),
     ...stored,
