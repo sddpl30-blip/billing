@@ -25,6 +25,11 @@ a separate Neon database and a separate Vercel project, with demo data only.
 6. **Check**: `/api/health` is ok with the latest `schemaVersion`; the society
    is the demo one. Sign-in codes are e-mailed, and demo accounts use
    `@demo.invalid`, so add a test e-mail under Users & roles and sign in with it.
+   **Demo resident for the bank**: put the demo e-mail in `docs/uat/demo-1.sql`
+   and run it in Neon's SQL Editor on the UAT database. It makes flat DEMO-1
+   (owner "Demo Resident") with a released bill of INR 100.00, and a resident
+   login that signs in by e-mailed code. It refuses to run on a database with
+   a live society.
 7. **Give the bank** the UAT project's fixed `*.vercel.app` address (preview
    URLs change on every deploy and cannot be whitelisted). Check Vercel's
    Deployment Protection does not block the gateway's callback.
