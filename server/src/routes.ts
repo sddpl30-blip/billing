@@ -161,6 +161,12 @@ async function takePayment(
   // flat dated in different months: both read the same open invoice and
   // both allocated against it. See lockFlatBalance.
   await lockFlatBalance(tx, { societyId: principal.societyId, flatId: input.flatId });
+  // The demo flat shown to the payment gateway is never paid against: a
+  // receipt is real money in the books.
+  const target = await tx.query<{ flat_no: string }>('SELECT flat_no FROM flats WHERE id = $1', [input.flatId]);
+  if (target.rows[0]?.flat_no === 'DEMO-1') {
+    throw badRequest('DEMO-1 is the demo flat for the payment gateway review. No payment can be recorded against it.');
+  }
 
   // A receipt number per month, with the series locked so two payments
   // taken at the same moment cannot be given the same number. Before the
