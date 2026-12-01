@@ -22,10 +22,27 @@ interface PayState {
   help: { phone: string | null; email: string | null };
   pending: { ticketNo: string; amountPaise: number; reportedAt: string; reference: string | null } | null;
   lastReceipt: { receiptNo: string; amountPaise: number; receivedOn: string } | null;
+  gateway?: { available: boolean; mode: 'uat' | 'live' | null; reason: string | null };
+}
+
+interface OnlineOrder {
+  orderId: string; flatNo: string; state: 'created' | 'pending' | 'success' | 'failed'; mode: 'uat' | 'live';
+  amountPaise: number; merchantTxnNo: string; gatewayTxnId: string | null; message: string | null; createdAt: string;
 }
 
 /** A bill opened from the e-mail's "Pay online" link: kept through sign-in. */
 const PAY_KEY = 'mv.payDocument';
+/** The order the bank has just sent the payer back about. */
+const STATUS_KEY = 'mv.payStatus';
+try {
+  const back = new URLSearchParams(window.location.search).get('payStatus');
+  if (back !== null && /^([0-9a-f-]{36}|unknown)$/i.test(back)) {
+    sessionStorage.setItem(STATUS_KEY, back);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('payStatus');
+    window.history.replaceState(null, '', url.toString());
+  }
+} catch { /* no storage */ }
 try {
   const asked = new URLSearchParams(window.location.search).get('pay');
   if (asked !== null && /^[0-9a-f-]{36}$/i.test(asked)) {
@@ -71,7 +88,7 @@ function HelpAndLinks() {
   );
 }
 
-type Step = 'pay' | 'report' | 'pending' | 'failed' | 'success';
+type Step = 'pay' | 'report' | 'pending' | 'failed' | 'success' | 'online';
 
 export function ResidentPay({ client, onError }: { client: ApiClient; onError?: (message: string) => void }) {
   const [state, setState] = useState<PayState | null>(null);
@@ -83,6 +100,8 @@ export function ResidentPay({ client, onError }: { client: ApiClient; onError?: 
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const [consent, setConsent] = useState(false);
+  const [order, setOrder] = useState<OnlineOrder | null | 'unknown'>(null);
 
   const load = useCallback(async () => {
     try {
@@ -99,6 +118,15 @@ export function ResidentPay({ client, onError }: { client: ApiClient; onError?: 
   useEffect(() => {
     void load().then(s => {
       if (s === null) return;
+      let back: string | null = null;
+      try { back = sessionStorage.getItem(STATUS_KEY); sessionStorage.removeItem(STATUS_KEY); } catch { /* none */ }
+      if (back !== null) {
+        setStep('online');
+        setOpen(true);
+        if (back === 'unknown') { setOrder('unknown'); return; }
+        void watchOrder(back);
+        return;
+      }
       let asked: string | null = null;
       try { asked = sessionStorage.getItem(PAY_KEY); sessionStorage.removeItem(PAY_KEY); } catch { /* none */ }
       if (asked === null) return;
@@ -107,6 +135,36 @@ export function ResidentPay({ client, onError }: { client: ApiClient; onError?: 
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load]);
+
+  /** Reads the order; while the bank has not settled it, asks again for a minute. */
+  const watchOrder = async (orderId: string): Promise<void> => {
+    for (let i = 0; i < 12; i += 1) {
+      try {
+        const o = await client.get<OnlineOrder>(`/api/pay/online/orders/${encodeURIComponent(orderId)}`);
+        setOrder(o);
+        if (o.state === 'success' || o.state === 'failed') { void load(); return; }
+      } catch {
+        setOrder('unknown');
+        return;
+      }
+      await new Promise(r => setTimeout(r, 5000));
+    }
+  };
+
+  const startOnline = async (): Promise<void> => {
+    if (state === null) return;
+    setBusy(true);
+    setProblem(null);
+    try {
+      const r = await client.post<{ orderId: string; redirectUrl: string }>('/api/pay/online/order', { flatId: state.flatId, consent });
+      window.location.assign(r.redirectUrl);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'The bank could not be reached. Please try again.';
+      setProblem(message);
+      onError?.(message);
+      setBusy(false);
+    }
+  };
 
   const openSheet = (s: PayState, paise?: number): void => {
     setAmount(((paise ?? s.duePaise) / 100).toFixed(2));
@@ -231,6 +289,8 @@ export function ResidentPay({ client, onError }: { client: ApiClient; onError?: 
                   : step === 'report' ? 'Tell us you have paid'
                   : step === 'pending' ? 'Payment being confirmed'
                   : step === 'failed' ? 'Payment not completed'
+                  : step === 'online' ? (order === null || order === 'unknown' || order.state === 'pending' || order.state === 'created'
+                    ? 'Payment is being confirmed' : order.state === 'success' ? 'Payment received' : 'Payment not completed')
                   : 'Payment received'}
               </h2>
               <button type="button" aria-label="Close" onClick={() => setOpen(false)} className="p-2 -m-2"><X className="w-5 h-5" aria-hidden /></button>
@@ -240,7 +300,9 @@ export function ResidentPay({ client, onError }: { client: ApiClient; onError?: 
               <>
                 {state.isDemo && (
                   <p role="alert" className="text-sm text-amber-900 bg-amber-50 border border-amber-300 rounded-xl p-3">
-                    Demo flat: this shows the payment screens only. No money can be paid from here.
+                    {state.gateway?.available === true
+                      ? 'Demo flat: only the bank test (UAT) payment below works. UPI and "I have paid" are off.'
+                      : 'Demo flat: this shows the payment screens only. No money can be paid from here.'}
                   </p>
                 )}
                 <div>
@@ -259,6 +321,28 @@ export function ResidentPay({ client, onError }: { client: ApiClient; onError?: 
                   <div className="flex justify-between px-3 py-2"><dt>Charges</dt><dd className="font-mono">{'₹'}0.00 <span className="text-[11px] text-[var(--mv-muted)]">(no charge for UPI)</span></dd></div>
                   <div className="flex justify-between px-3 py-2 font-bold"><dt>You pay</dt><dd className="font-mono">{amountOk ? rupees(amountPaise) : '-'}</dd></div>
                 </dl>
+
+                {state.gateway?.available === true && (
+                  <div className="rounded-xl border-2 border-[var(--mv-accent)] p-3 space-y-2">
+                    <p className="text-sm font-bold">Pay online through the bank (card, net banking, UPI)</p>
+                    {state.gateway.mode === 'uat' && (
+                      <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-300 rounded-lg p-2">
+                        Bank test mode (UAT): the bank's test page, no real money moves.
+                      </p>
+                    )}
+                    <p className="text-[11px] text-[var(--mv-muted)]">The amount is your full dues, {rupees(state.duePaise)}, and cannot be changed on the bank's page.</p>
+                    <label className="flex items-start gap-2 text-xs">
+                      <input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} className="mt-0.5 w-4 h-4 accent-[var(--mv-accent)]" />
+                      <span>I agree to the <a href="/terms" target="_blank" rel="noopener" className="underline">Terms</a> and the{' '}
+                        <a href="/refund-policy" target="_blank" rel="noopener" className="underline">Refund Policy</a>.</span>
+                    </label>
+                    {problem !== null && <p role="alert" className="text-xs text-red-700">{problem}</p>}
+                    <button type="button" disabled={!consent || busy} onClick={() => void startOnline()}
+                      className="w-full min-h-[56px] rounded-xl bg-[var(--mv-accent)] text-white text-lg font-bold disabled:opacity-50">
+                      {busy ? 'Opening the bank…' : `Pay ${rupees(state.duePaise)} online`}
+                    </button>
+                  </div>
+                )}
 
                 {/* UPI first. */}
                 {state.isDemo || state.upi === null || link === null ? (
@@ -337,6 +421,43 @@ export function ResidentPay({ client, onError }: { client: ApiClient; onError?: 
                 </p>
                 <p>If money was taken but the payment shows as failed, your bank usually returns it in 5 to 7 working days. Please do not pay again until you check; call or e-mail us below if you are unsure.</p>
                 <button type="button" onClick={() => setStep('pay')} className="w-full min-h-[52px] rounded-xl bg-[var(--mv-accent)] text-white font-bold">Try again</button>
+              </div>
+            )}
+
+            {step === 'online' && (
+              <div className="space-y-3 text-sm">
+                {order === 'unknown' ? (
+                  <p className="flex items-start gap-2 text-amber-900 bg-amber-50 border border-amber-300 rounded-xl p-3">
+                    <Clock className="w-6 h-6 shrink-0" aria-hidden />
+                    <span>We could not match the bank's reply to a payment. <strong>Please do not pay again.</strong> Call or e-mail us below and we will check.</span>
+                  </p>
+                ) : order === null || order.state === 'pending' || order.state === 'created' ? (
+                  <>
+                    <p className="flex items-start gap-2 text-amber-900 bg-amber-50 border border-amber-300 rounded-xl p-3">
+                      <Clock className="w-6 h-6 shrink-0" aria-hidden />
+                      <span><strong>Please do not pay again.</strong> The bank is confirming your payment{order === null ? '' : ` of ${rupees(order.amountPaise)}`}. This page checks by itself.</span>
+                    </p>
+                    {order !== null && <p className="text-xs text-[var(--mv-muted)]">Reference {order.merchantTxnNo}</p>}
+                  </>
+                ) : order.state === 'success' ? (
+                  <>
+                    <p className="flex items-start gap-2 text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                      <CheckCircle2 className="w-6 h-6 shrink-0" aria-hidden />
+                      <span><strong>Payment received</strong>: {rupees(order.amountPaise)}. Thank you.</span>
+                    </p>
+                    <p className="text-xs text-[var(--mv-muted)]">Reference {order.merchantTxnNo}{order.gatewayTxnId === null ? '' : `, bank reference ${order.gatewayTxnId}`}.
+                      {order.mode === 'uat' ? ' Bank test mode: no real money moved and nothing is recorded in the accounts.' : ' The receipt is e-mailed to you.'}</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="flex items-start gap-2 text-red-800 bg-red-50 border border-red-200 rounded-xl p-3">
+                      <XCircle className="w-6 h-6 shrink-0" aria-hidden />
+                      <span>The payment did not go through{order.message === null ? '' : `: ${order.message}`}.</span>
+                    </p>
+                    <p>No money was taken, or if it was, your bank returns it in 5 to 7 working days.</p>
+                    <button type="button" onClick={() => setStep('pay')} className="w-full min-h-[52px] rounded-xl bg-[var(--mv-accent)] text-white font-bold">Try again</button>
+                  </>
+                )}
               </div>
             )}
 

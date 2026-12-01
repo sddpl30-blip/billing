@@ -103,7 +103,7 @@ export function buildApp(
     ...createNoticeRoutes({ pool, email }),
     ...createEditRoutes({ pool }),
     ...createScheduleRoutes({ pool }),
-    ...createPayRoutes({ pool }),
+    ...createPayRoutes({ pool, config }),
     ...createGoogleRoutes({ config, log, auth }),
   ];
 
