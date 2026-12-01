@@ -39,7 +39,7 @@ export async function gatewayFor(q: Queryable, flatNo: string): Promise<GatewayA
 }
 
 function orderNo(): string {
-  // Letters and digits only, under 30 characters, unique. [confirm length]
+  // Letters and digits only, at most 20 (the spec), unique.
   return `MV${Date.now().toString(36).toUpperCase()}${randomBytes(3).toString('hex').toUpperCase()}`;
 }
 

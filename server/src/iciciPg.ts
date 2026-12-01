@@ -10,15 +10,18 @@
  *   ICICI_PG_URL      base, default https://pgpayuat.icici.bank.in (UAT)
  *   ICICI_PG_MODE     'uat' (default). 'live' is refused until it is built.
  *
- * WRITTEN WITHOUT THE BANK'S API DOCUMENT, from the platform's published
- * conventions. The parts to confirm against the document are marked
- * [confirm]. Every request and every answer is stored raw
- * (payment_gateway_events), so a difference shows up in UAT straight away.
+ * Follows ICICI's "Initiate Sale & Transaction APIs (UAT)" and the Gateway
+ * Interface Specification v0.4: initiateSale (JSON, hash in the body),
+ * STATUS on the command API (form, merchantTxnNo = originalTxnNo), the
+ * return as a form POST, and the Payment Advice webhook. Every request and
+ * every answer is stored raw (payment_gateway_events).
  */
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 export interface GatewayConfig {
+  /** The API root: /tsp/pg/api on UAT, /pg/api in production (the bank's section 7). */
+  readonly apiRoot: string;
   readonly merchantId: string;
   readonly aggregatorId: string;
   readonly key: string;
@@ -32,22 +35,21 @@ export function gatewayConfig(env: Record<string, string | undefined> = process.
   const key = (env.ICICI_PG_KEY ?? '').trim();
   if (merchantId === '' || key === '') return null;
   const mode = (env.ICICI_PG_MODE ?? 'uat').trim() === 'live' ? 'live' : 'uat';
-  return {
-    merchantId, aggregatorId, key, mode,
-    baseUrl: ((env.ICICI_PG_URL ?? '').trim() || 'https://pgpayuat.icici.bank.in').replace(/\/$/, ''),
-  };
+  const baseUrl = ((env.ICICI_PG_URL ?? '').trim() || 'https://pgpayuat.icici.bank.in').replace(/\/$/, '');
+  return { merchantId, aggregatorId, key, mode, baseUrl, apiRoot: `${baseUrl}${mode === 'live' ? '/pg/api' : '/tsp/pg/api'}` };
 }
 
 /**
- * The secure hash: HMAC-SHA256, keyed with the secure key, over the values of
- * every non-empty field except secureHash, in the order of the field names,
- * joined with nothing; lower-case hex. [confirm]
+ * The secure hash (the bank's section 2.1): HMAC-SHA256, keyed with the secure
+ * key, over the values of every field except secureHash, in ascending order of
+ * the field names, joined with nothing. Null and empty values are left out; a
+ * nested object (udfFields) goes in as its JSON. Lower-case hex.
  */
 export function secureHash(fields: Record<string, unknown>, key: string): string {
   const text = Object.keys(fields)
     .filter(k => k !== 'secureHash' && fields[k] !== undefined && fields[k] !== null && String(fields[k]) !== '')
     .sort()
-    .map(k => String(fields[k]))
+    .map(k => (typeof fields[k] === 'object' ? JSON.stringify(fields[k]) : String(fields[k])))
     .join('');
   return createHmac('sha256', key).update(text, 'utf8').digest('hex');
 }
@@ -72,11 +74,11 @@ export interface InitiateResult {
   readonly redirectUrl: string | null;
   readonly responseCode: string | null;
   readonly message: string | null;
-  readonly request: Record<string, string>;
+  readonly request: Record<string, string | number>;
   readonly response: unknown;
 }
 
-/** initiateSale: the bank answers with where to send the payer. [confirm field names] */
+/** initiateSale (section 1.1): the bank answers with where to send the payer. */
 export async function initiateSale(
   config: GatewayConfig,
   input: {
@@ -84,13 +86,13 @@ export async function initiateSale(
     mobile?: string | null; name?: string | null; note?: string | null;
   },
 ): Promise<InitiateResult> {
-  const request: Record<string, string> = {
+  const request: Record<string, string | number> = {
     merchantId: config.merchantId,
     ...(config.aggregatorId === '' ? {} : { aggregatorID: config.aggregatorId }),
     merchantTxnNo: input.merchantTxnNo,
     amount: rupeesText(input.amountPaise),
     currencyCode: '356',
-    payType: '0',
+    payType: 0,
     customerEmailID: input.email,
     transactionType: 'SALE',
     returnURL: input.returnUrl,
@@ -102,7 +104,7 @@ export async function initiateSale(
   const body = { ...request, secureHash: secureHash(request, config.key) };
   let response: unknown = null;
   try {
-    const r = await fetch(`${config.baseUrl}/tsp/pg/api/v2/initiateSale`, {
+    const r = await fetch(`${config.apiRoot}/v2/initiateSale`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify(body),
@@ -117,7 +119,7 @@ export async function initiateSale(
   const code = typeof res.responseCode === 'string' ? res.responseCode : null;
   const redirect = typeof res.redirectURI === 'string' ? res.redirectURI : null;
   const ctx = typeof res.tranCtx === 'string' ? res.tranCtx : null;
-  // R1000 is "request accepted". [confirm]
+  // R1000: request accepted (the bank's section 4.1).
   const ok = code === 'R1000' && redirect !== null && ctx !== null;
   return {
     ok,
@@ -131,19 +133,28 @@ export async function initiateSale(
 
 export type GatewayOutcome = 'success' | 'failed' | 'pending';
 
-/** What a status answer, or the return to our site, says happened. [confirm codes] */
+/**
+ * What a status answer, or the return to our site, says happened. On a status
+ * answer txnStatus decides (SUC, REJ, ERR; REQ is still in process). Without
+ * one (the return form, the advice), 0 / 00 / 000 / 0000 is success, and
+ * P0030 (awaiting the payer), U1000 (pending) and R1000 (accepted) are still
+ * pending, never failed (the bank's FAQ 9). Anything else is a failure.
+ */
+const SUCCESS_CODES = new Set(['0', '00', '000', '0000']);
+const PENDING_CODES = new Set(['P0030', 'U1000', 'R1000', 'REQ', '']);
+
 export function outcomeOf(fields: Record<string, unknown>): GatewayOutcome {
   const status = String(fields.txnStatus ?? '').toUpperCase();
-  const code = String(fields.txnResponseCode ?? fields.responseCode ?? '');
-  if (status === 'SUC' || status === 'SUCCESS') return 'success';
-  if (status === 'REJ' || status === 'ERR' || status === 'FAIL' || status === 'FAILED') return 'failed';
-  if (status === '' && (code === '0000' || code === '000')) return 'success';
-  if (status === 'PEN' || status === 'PENDING' || status === 'INI' || code === '') return 'pending';
-  if (status === '' && code !== '0000' && code !== '000' && code !== 'R1000') return 'failed';
-  return 'pending';
+  if (status === 'SUC') return 'success';
+  if (status === 'REJ' || status === 'ERR') return 'failed';
+  if (status !== '') return 'pending';
+  const code = String(fields.txnResponseCode ?? fields.responseCode ?? '').toUpperCase();
+  if (SUCCESS_CODES.has(code)) return 'success';
+  if (PENDING_CODES.has(code)) return 'pending';
+  return 'failed';
 }
 
-/** STATUS on the command API: the bank's own word on an order. [confirm] */
+/** STATUS on the command API (spec 12.1): the bank's own word on an order. merchantTxnNo is the original's. */
 export async function statusCheck(
   config: GatewayConfig, merchantTxnNo: string,
 ): Promise<{ outcome: GatewayOutcome; fields: Record<string, unknown>; verified: boolean; error: string | null }> {
@@ -157,7 +168,7 @@ export async function statusCheck(
   const signed: Record<string, string> = { ...request, secureHash: secureHash(request, config.key) };
   const form = Object.entries(signed).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
   try {
-    const r = await fetch(`${config.baseUrl}/tsp/pg/api/command`, {
+    const r = await fetch(`${config.apiRoot}/command`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
       body: form,

@@ -97,6 +97,17 @@ export function createPayRoutes(deps: { pool: PgPool; config: Config }): RouteDe
     return back(fields);
   }, { authenticated: false, csrfExempt: true });
 
+  /**
+   * Payment Advice (the bank's section 3.1): the bank tells our server directly,
+   * as a form or JSON, even if the payer never comes back. Recorded, then the
+   * status API decides, exactly as for the return. Any 200 is "delivered".
+   */
+  const advice = route('POST', '/api/pay/online/advice', async (ctx) => {
+    const raw = ctx.rawBody;
+    const orderId = await handleReturn(pool, raw !== null && typeof raw === 'object' ? raw as Record<string, unknown> : {});
+    return ok({ received: true, matched: orderId !== null });
+  }, { authenticated: false, csrfExempt: true });
+
   const onlineStatus = route('GET', '/api/pay/online/orders/:id', async (ctx) => {
     const principal = who(ctx);
     let view = await orderView(pool, { societyId: principal.societyId, orderId: ctx.params.id });
@@ -109,5 +120,5 @@ export function createPayRoutes(deps: { pool: PgPool; config: Config }): RouteDe
     return ok(shown);
   });
 
-  return [getPay, reportPaid, startOnline, returnPost, returnGet, onlineStatus];
+  return [getPay, reportPaid, startOnline, returnPost, returnGet, advice, onlineStatus];
 }

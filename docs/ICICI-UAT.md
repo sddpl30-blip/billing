@@ -13,10 +13,17 @@ What is built (UAT only):
 - Every request and reply is kept raw in `payment_gateway_events`.
 - In UAT nothing reaches the books: no receipt and no ledger entry. Real flats do not see the button.
 
-Written without the bank's API document. Field names, the hash rule and the
-response codes follow the platform's usual conventions and are marked
-`[confirm]` in `server/src/iciciPg.ts`. The first UAT payment shows whether
-they match. If not, the stored replies show what to change.
+Built to ICICI's "Initiate Sale & Transaction APIs (UAT)" and the Gateway
+Interface Specification v0.4. The hash function reproduces the bank's own
+sample hashes for the status request, the refund request and a real payment
+advice. Payment Advice (the bank's webhook) is received at
+`/api/pay/online/advice`. Ask ICICI to map it to the MID:
+`https://billing-five-kappa.vercel.app/api/pay/online/advice`.
+
+UAT test payment details (from the bank's document):
+- Card: 4761 3400 0000 0035, expiry 12/26, CVV 123, OTP 123456.
+- Net banking: "CC Avenue Test Bank", login/OTP 123456.
+- UPI: test@ybl.
 
 ## Switching it on (UAT)
 

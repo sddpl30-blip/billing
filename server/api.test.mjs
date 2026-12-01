@@ -5543,12 +5543,17 @@ await check('the demo flat pays through the bank in UAT: signed request, status 
     equal(init.goodHash, true, 'the request is signed');
     equal(init.fields.amount, '100.00', 'the amount is the bill, from the server');
     equal(init.fields.merchantId, '100000000007164', 'the merchant id from the environment');
+    equal(init.fields.payType, 0, 'payType 0, standard redirection');
+    equal(init.url, '/tsp/pg/api/v2/initiateSale', 'the UAT path');
+    const statusCall = () => seen.find(s => s.url.includes('command'));
     const t1 = txnOf(first.orderId);
     outcome.set(t1, { txnStatus: 'SUC', amount: '100.00' });
     const r1 = await returnWith(signed({ merchantTxnNo: t1, responseCode: '0000', amount: '100.00' }));
     equal(r1.status, 303, 'the payer is sent on');
     matches(r1.headers.get('location'), new RegExp(`/\\?payStatus=${first.orderId}$`), 'to the status screen');
     equal(stateOf(first.orderId), 'success', 'paid, on the bank\'s word');
+    equal(statusCall().fields.transactionType, 'STATUS', 'asked with STATUS');
+    equal(statusCall().fields.merchantTxnNo, statusCall().fields.originalTxnNo, 'merchantTxnNo is the original, as the spec says');
     const view = (await demo.get(`/api/pay/online/orders/${first.orderId}`)).body;
     equal(view.state, 'success', 'the status screen says so');
     await returnWith(signed({ merchantTxnNo: t1, responseCode: '0000', amount: '100.00' }));
@@ -5576,7 +5581,23 @@ await check('the demo flat pays through the bank in UAT: signed request, status 
     truthy(oCount(`SELECT count(*) FROM payment_gateway_events WHERE order_id = '${third.orderId}' AND payload ? 'mismatch';`) === 1, 'and kept as an exception');
     psql(`UPDATE payment_orders SET state = 'failed' WHERE id = '${third.orderId}';`);
 
-    // 5. A reply about an order we never made.
+    // 5. The bank's Payment Advice (server to server, JSON), with no return by the payer.
+    const fourth = await order();
+    const t4 = txnOf(fourth.orderId);
+    outcome.set(t4, { txnStatus: 'SUC', amount: '100.00' });
+    const advised = await fetch(`${base}/api/pay/online/advice`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(signed({ merchantTxnNo: t4, responseCode: '0000', amount: '100.00', txnID: 'T4' })),
+    });
+    equal(advised.status, 200, 'the advice is acknowledged with a 200');
+    equal(stateOf(fourth.orderId), 'success', 'and settles the order through the status API');
+    const { outcomeOf } = await import('../.server-build/server/src/iciciPg.js');
+    equal(outcomeOf({ responseCode: 'P0030' }), 'pending', 'awaiting the payer is pending, never failed');
+    equal(outcomeOf({ txnStatus: 'REQ', txnResponseCode: '' }), 'pending', 'REQ is still in process');
+    equal(outcomeOf({ responseCode: '039' }), 'failed', '039 is rejected');
+    equal(outcomeOf({ responseCode: '000', txnStatus: 'REJ' }), 'failed', 'txnStatus decides over the request code');
+
+    // 6. A reply about an order we never made.
     const r5 = await returnWith(signed({ merchantTxnNo: `NOTOURS${oStamp}`, responseCode: '0000' }));
     matches(r5.headers.get('location'), /payStatus=unknown$/, 'an unknown order goes to "we could not match it"');
     truthy(oCount(`SELECT count(*) FROM payment_gateway_events WHERE kind = 'unmatched' AND payload->>'merchantTxnNo' = 'NOTOURS${oStamp}';`) === 1, 'and is kept');
