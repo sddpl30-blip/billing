@@ -5577,9 +5577,9 @@ await check('the demo flat pays through the bank in UAT: signed request, status 
     psql(`UPDATE payment_orders SET state = 'failed' WHERE id = '${third.orderId}';`);
 
     // 5. A reply about an order we never made.
-    const r5 = await returnWith(signed({ merchantTxnNo: 'NOTOURS1', responseCode: '0000' }));
+    const r5 = await returnWith(signed({ merchantTxnNo: `NOTOURS${oStamp}`, responseCode: '0000' }));
     matches(r5.headers.get('location'), /payStatus=unknown$/, 'an unknown order goes to "we could not match it"');
-    truthy(oCount(`SELECT count(*) FROM payment_gateway_events WHERE kind = 'unmatched' AND payload->>'merchantTxnNo' = 'NOTOURS1';`) === 1, 'and is kept');
+    truthy(oCount(`SELECT count(*) FROM payment_gateway_events WHERE kind = 'unmatched' AND payload->>'merchantTxnNo' = 'NOTOURS${oStamp}';`) === 1, 'and is kept');
 
     // UAT never touches the books.
     equal(books(), booksBefore, 'no ledger entry from any UAT payment');
