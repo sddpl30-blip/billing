@@ -5,11 +5,13 @@
  */
 
 import type { PgPool } from './pg';
+import type { Config } from './config';
 import { badRequest, route, type RequestContext, type Reply, type RouteDefinition } from './http';
 import { v } from './validate';
 import { requireFlatAccess, type Principal } from './rbac';
 import { audit } from './audit';
 import { payState, reportPayment } from './residentPay';
+import { createOrder, gatewayFor, handleReturn, orderView, refreshOrder } from './onlinePay';
 import { isoDateInIndia } from '../../src/accounting/clock';
 
 const ok = (body: unknown): Reply => ({ status: 200, body });
@@ -27,13 +29,15 @@ function flatOf(principal: Principal, asked: string | null): string {
   return flatId;
 }
 
-export function createPayRoutes(deps: { pool: PgPool }): RouteDefinition[] {
-  const { pool } = deps;
+export function createPayRoutes(deps: { pool: PgPool; config: Config }): RouteDefinition[] {
+  const { pool, config } = deps;
+  const origin = config.allowedOrigin.replace(/\/$/, '');
 
   const getPay = route('GET', '/api/pay', async (ctx) => {
     const principal = who(ctx);
     const flatId = flatOf(principal, ctx.query.get('flatId'));
-    return ok(await payState(pool, { societyId: principal.societyId, flatId, today: isoDateInIndia() }));
+    const state = await payState(pool, { societyId: principal.societyId, flatId, today: isoDateInIndia() });
+    return ok({ ...state, gateway: await gatewayFor(pool, state.flatNo) });
   });
 
   const reportPaid = route('POST', '/api/pay/report', async (ctx) => {
@@ -60,5 +64,50 @@ export function createPayRoutes(deps: { pool: PgPool }): RouteDefinition[] {
     return ok({ ...result, state: await payState(pool, { societyId: principal.societyId, flatId, today: isoDateInIndia() }) });
   });
 
-  return [getPay, reportPaid];
+  // --- online through the bank (ICICI), UAT for now --------------------------
+
+  const startOnline = route('POST', '/api/pay/online/order', async (ctx) => {
+    const principal = who(ctx);
+    const input = ctx.body(v.object({ flatId: v.uuid().optional(), consent: v.boolean() }));
+    const flatId = flatOf(principal, input.flatId ?? null);
+    const order = await createOrder(pool, {
+      societyId: principal.societyId, flatId, userId: principal.userId, email: principal.email,
+      origin, consent: input.consent, today: isoDateInIndia(),
+    });
+    await pool.transaction(tx => audit(tx, {
+      societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+      action: 'payment.online.start', subjectTable: 'payment_orders', subjectId: order.orderId,
+      detail: { flatId }, requestId: ctx.requestId,
+    }));
+    return ok(order);
+  });
+
+  /** Where the bank sends the payer back: a form POST (or a GET). Then on to the status screen. */
+  const back = async (fields: Record<string, unknown>): Promise<Reply> => {
+    const orderId = await handleReturn(pool, fields);
+    return { status: 303, headers: { Location: `${origin}/?payStatus=${orderId ?? 'unknown'}` }, body: { orderId } };
+  };
+  const returnPost = route('POST', '/api/pay/online/return', async (ctx) => {
+    const raw = ctx.rawBody;
+    return back(raw !== null && typeof raw === 'object' ? raw as Record<string, unknown> : {});
+  }, { authenticated: false, csrfExempt: true });
+  const returnGet = route('GET', '/api/pay/online/return', async (ctx) => {
+    const fields: Record<string, unknown> = {};
+    ctx.query.forEach((value, key) => { fields[key] = value; });
+    return back(fields);
+  }, { authenticated: false, csrfExempt: true });
+
+  const onlineStatus = route('GET', '/api/pay/online/orders/:id', async (ctx) => {
+    const principal = who(ctx);
+    let view = await orderView(pool, { societyId: principal.societyId, orderId: ctx.params.id });
+    requireFlatAccess(principal, view.flatId, 'invoice.read.any');
+    if (view.state === 'pending' || view.state === 'created') {
+      await refreshOrder(pool, view.orderId);
+      view = await orderView(pool, { societyId: principal.societyId, orderId: ctx.params.id });
+    }
+    const { flatId: _flat, ...shown } = view;
+    return ok(shown);
+  });
+
+  return [getPay, reportPaid, startOnline, returnPost, returnGet, onlineStatus];
 }

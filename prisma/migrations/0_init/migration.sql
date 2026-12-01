@@ -26,7 +26,7 @@
 -- applied has since changed. This file ends by recording the same rows, so a
 -- database created from it is consistent with the runner too.
 --
--- Covers: 001_initial.sql, 002_balance_guard.sql, 003_domain.sql, 004_fix_allocation_guard.sql, 005_login_identity.sql, 006_gst_register_notes.sql, 007_canonical_billing_period.sql, 008_security_hardening.sql, 009_bank_match_once.sql, 010_opening_balances.sql, 011_login_emails.sql, 012_opening_dues_and_pi_details.sql, 013_payment_qr.sql, 014_receipt_requests.sql, 015_owner_extra_emails.sql, 016_owner_gstin.sql, 017_tax_invoice_requests.sql
+-- Covers: 001_initial.sql, 002_balance_guard.sql, 003_domain.sql, 004_fix_allocation_guard.sql, 005_login_identity.sql, 006_gst_register_notes.sql, 007_canonical_billing_period.sql, 008_security_hardening.sql, 009_bank_match_once.sql, 010_opening_balances.sql, 011_login_emails.sql, 012_opening_dues_and_pi_details.sql, 013_payment_qr.sql, 014_receipt_requests.sql, 015_owner_extra_emails.sql, 016_owner_gstin.sql, 017_tax_invoice_requests.sql, 018_payment_orders.sql
 
 -- ====================================================================
 -- 001_initial.sql
@@ -2044,6 +2044,66 @@ COMMIT;
 
 
 -- ====================================================================
+-- 018_payment_orders.sql
+-- ====================================================================
+
+-- Migration 018: online payment orders (ICICI payment gateway).
+--
+-- One row per attempt to pay online: our order number (merchantTxnNo), the
+-- flat, the amount taken from the bill (never from the browser), and where it
+-- has got to. Every message to and from the bank is kept in
+-- payment_gateway_events, raw, with whether its signature checked out.
+-- Nothing is ever deleted.
+--
+-- In UAT (the bank's test environment) an order never becomes a receipt: test
+-- money must not reach the books. The mode is stored on each order.
+
+BEGIN;
+
+CREATE TABLE payment_orders (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  society_id       UUID NOT NULL REFERENCES societies(id) ON DELETE RESTRICT,
+  flat_id          UUID NOT NULL REFERENCES flats(id) ON DELETE RESTRICT,
+  merchant_txn_no  TEXT NOT NULL UNIQUE,
+  amount_paise     BIGINT NOT NULL CHECK (amount_paise > 0),
+  mode             TEXT NOT NULL CHECK (mode IN ('uat', 'live')),
+  state            TEXT NOT NULL DEFAULT 'created'
+                   CHECK (state IN ('created', 'pending', 'success', 'failed')),
+  gateway_txn_id   TEXT,
+  response_code    TEXT,
+  response_text    TEXT,
+  consent_at       TIMESTAMPTZ NOT NULL,
+  created_by       UUID REFERENCES users(id),
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  payment_id       UUID REFERENCES payments(id),
+  CHECK (mode = 'live' OR payment_id IS NULL)
+);
+
+CREATE INDEX payment_orders_by_flat ON payment_orders (society_id, flat_id, created_at DESC);
+CREATE INDEX payment_orders_open ON payment_orders (state, created_at) WHERE state IN ('created', 'pending');
+
+CREATE TABLE payment_gateway_events (
+  id         BIGSERIAL PRIMARY KEY,
+  order_id   UUID REFERENCES payment_orders(id) ON DELETE RESTRICT,
+  kind       TEXT NOT NULL CHECK (kind IN ('initiate', 'return', 'status', 'unmatched')),
+  verified   BOOLEAN NOT NULL,
+  payload    JSONB NOT NULL,
+  at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX payment_gateway_events_by_order ON payment_gateway_events (order_id, at);
+
+CREATE RULE payment_orders_no_delete AS ON DELETE TO payment_orders DO INSTEAD NOTHING;
+CREATE RULE payment_gateway_events_no_delete AS ON DELETE TO payment_gateway_events DO INSTEAD NOTHING;
+
+COMMENT ON TABLE payment_orders IS
+  'An attempt to pay online. In UAT it never becomes a receipt. Kept for ever.';
+
+COMMIT;
+
+
+-- ====================================================================
 -- The runner's own record, so both migration tools agree about this database.
 -- ====================================================================
 
@@ -2064,5 +2124,6 @@ INSERT INTO schema_migrations (version, checksum) VALUES
   ('014_receipt_requests.sql', '8f8ca777f5cbb08f'),
   ('015_owner_extra_emails.sql', '7aba7bf96980d437'),
   ('016_owner_gstin.sql', 'd71b5ce16089c78b'),
-  ('017_tax_invoice_requests.sql', 'd29a5fca0fe11f38')
+  ('017_tax_invoice_requests.sql', 'd29a5fca0fe11f38'),
+  ('018_payment_orders.sql', '28d79ba4041b1181')
 ON CONFLICT (version) DO NOTHING;

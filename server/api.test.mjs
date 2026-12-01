@@ -5468,6 +5468,132 @@ await check('the bill e-mail link and button open the bill; a reminder goes once
   }
 });
 
+suite('online payment through the bank (ICICI UAT), against a stand-in for the bank');
+
+await check('the demo flat pays through the bank in UAT: signed request, status confirmed by the bank, tampering and mismatches refused, nothing reaches the books', async () => {
+  const { createServer } = await import('node:http');
+  const { secureHash } = await import('../.server-build/server/src/iciciPg.js');
+  const { hashPassword } = await import('../.server-build/server/src/security.js');
+  const KEY = 'test-key-not-a-real-one';
+  // The bank, as the code expects it to behave.
+  const seen = [];
+  const outcome = new Map();   // merchantTxnNo -> { txnStatus, amount }
+  const bank = createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      const fields = req.url.includes('initiateSale') ? JSON.parse(body) : Object.fromEntries(new URLSearchParams(body));
+      const goodHash = fields.secureHash === secureHash(fields, KEY);
+      seen.push({ url: req.url, fields, goodHash });
+      let reply;
+      if (!goodHash) reply = { responseCode: 'P1006', respDescription: 'Invalid secure hash' };
+      else if (req.url.includes('initiateSale')) reply = { responseCode: 'R1000', redirectURI: 'https://bank.example/pay', tranCtx: `ctx-${fields.merchantTxnNo}` };
+      else {
+        const o = outcome.get(fields.merchantTxnNo) ?? { txnStatus: 'PEN', amount: '0.00' };
+        reply = { responseCode: '0000', merchantTxnNo: fields.merchantTxnNo, txnID: `T${fields.merchantTxnNo}`, txnStatus: o.txnStatus,
+          txnResponseCode: o.txnStatus === 'SUC' ? '0000' : '0039', amount: o.amount };
+        reply.secureHash = secureHash(reply, KEY);
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(reply));
+    });
+  });
+  await new Promise(r => bank.listen(0, '127.0.0.1', r));
+  const saved = { ...process.env };
+  Object.assign(process.env, {
+    ICICI_PG_MID: '100000000007164', ICICI_PG_AGG_ID: 'A100000000007164', ICICI_PG_KEY: KEY,
+    ICICI_PG_URL: `http://127.0.0.1:${bank.address().port}`, ICICI_PG_MODE: 'uat',
+  });
+  try {
+    // The demo resident, with a password for this check only.
+    const email = `icici-uat-${oStamp}@${oDomain}`;
+    equal((await oManager.post('/api/admin/demo-resident', { email })).status, 200, 'demo resident on');
+    psql(`UPDATE users SET password_hash = '${hashPassword(PASSWORD)}' WHERE email = '${email}';`);
+    const demo = new Client(base);
+    await demo.signIn(email, PASSWORD);
+    const flatId = psql(`SELECT id FROM flats WHERE society_id = '${oFixture.societyId}' AND flat_no = 'DEMO-1';`).out;
+    const books = () => oCount(`SELECT count(*) FROM journal_postings WHERE society_id = '${oFixture.societyId}';`);
+    const receipts = () => oCount(`SELECT count(*) FROM payments WHERE flat_id = '${flatId}';`);
+    const booksBefore = books(); const receiptsBefore = receipts();
+
+    const pay = (await demo.get('/api/pay')).body;
+    equal(pay.gateway.available, true, 'offered to the demo flat');
+    equal(pay.gateway.mode, 'uat', 'in UAT');
+    equal((await resident.get('/api/pay')).body.gateway.available, false, 'not to a real flat in UAT');
+
+    equal((await demo.post('/api/pay/online/order', { consent: false })).status, 400, 'the consent tick is required by the server');
+
+    const returnWith = async (fields) => fetch(`${base}/api/pay/online/return`, {
+      method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(fields).toString(),
+    });
+    const order = async () => {
+      const r = await demo.post('/api/pay/online/order', { consent: true });
+      equal(r.status, 200, `order ${JSON.stringify(r.body).slice(0, 200)}`);
+      return r.body;
+    };
+    const txnOf = (orderId) => psql(`SELECT merchant_txn_no FROM payment_orders WHERE id = '${orderId}';`).out;
+    const stateOf = (orderId) => psql(`SELECT state FROM payment_orders WHERE id = '${orderId}';`).out;
+    const signed = (fields) => ({ ...fields, secureHash: secureHash(fields, KEY) });
+
+    // 1. Success, confirmed by the bank's status API.
+    const first = await order();
+    matches(first.redirectUrl, /^https:\/\/bank\.example\/pay\?tranCtx=ctx-MV/, 'sent to the bank with its context');
+    const init = seen.find(s => s.url.includes('initiateSale'));
+    equal(init.goodHash, true, 'the request is signed');
+    equal(init.fields.amount, '100.00', 'the amount is the bill, from the server');
+    equal(init.fields.merchantId, '100000000007164', 'the merchant id from the environment');
+    const t1 = txnOf(first.orderId);
+    outcome.set(t1, { txnStatus: 'SUC', amount: '100.00' });
+    const r1 = await returnWith(signed({ merchantTxnNo: t1, responseCode: '0000', amount: '100.00' }));
+    equal(r1.status, 303, 'the payer is sent on');
+    matches(r1.headers.get('location'), new RegExp(`/\\?payStatus=${first.orderId}$`), 'to the status screen');
+    equal(stateOf(first.orderId), 'success', 'paid, on the bank\'s word');
+    const view = (await demo.get(`/api/pay/online/orders/${first.orderId}`)).body;
+    equal(view.state, 'success', 'the status screen says so');
+    await returnWith(signed({ merchantTxnNo: t1, responseCode: '0000', amount: '100.00' }));
+    equal(stateOf(first.orderId), 'success', 'a repeated return changes nothing');
+
+    // 2. A return claiming success with a forged signature: the bank says pending, so pending.
+    const second = await order();
+    const t2 = txnOf(second.orderId);
+    outcome.set(t2, { txnStatus: 'PEN', amount: '100.00' });
+    await returnWith({ merchantTxnNo: t2, responseCode: '0000', amount: '100.00', secureHash: 'forged' });
+    equal(stateOf(second.orderId), 'pending', 'a forged success is not believed');
+    equal(psql(`SELECT verified::text FROM payment_gateway_events WHERE order_id = '${second.orderId}' AND kind = 'return';`).out, 'false', 'and is recorded as unverified');
+    // While one is being confirmed, no second order.
+    equal((await demo.post('/api/pay/online/order', { consent: true })).status, 409, 'no second payment while one is pending');
+    // 3. The bank then rejects it.
+    outcome.set(t2, { txnStatus: 'REJ', amount: '100.00' });
+    equal((await demo.get(`/api/pay/online/orders/${second.orderId}`)).body.state, 'failed', 'the status screen asks the bank again: failed');
+
+    // 4. The bank says paid, but a different amount: never settled as paid.
+    const third = await order();
+    const t3 = txnOf(third.orderId);
+    outcome.set(t3, { txnStatus: 'SUC', amount: '99.00' });
+    await returnWith(signed({ merchantTxnNo: t3, responseCode: '0000', amount: '99.00' }));
+    equal(stateOf(third.orderId), 'pending', 'an amount mismatch is held, not paid');
+    truthy(oCount(`SELECT count(*) FROM payment_gateway_events WHERE order_id = '${third.orderId}' AND payload ? 'mismatch';`) === 1, 'and kept as an exception');
+    psql(`UPDATE payment_orders SET state = 'failed' WHERE id = '${third.orderId}';`);
+
+    // 5. A reply about an order we never made.
+    const r5 = await returnWith(signed({ merchantTxnNo: 'NOTOURS1', responseCode: '0000' }));
+    matches(r5.headers.get('location'), /payStatus=unknown$/, 'an unknown order goes to "we could not match it"');
+    truthy(oCount(`SELECT count(*) FROM payment_gateway_events WHERE kind = 'unmatched' AND payload->>'merchantTxnNo' = 'NOTOURS1';`) === 1, 'and is kept');
+
+    // UAT never touches the books.
+    equal(books(), booksBefore, 'no ledger entry from any UAT payment');
+    equal(receipts(), receiptsBefore, 'and no receipt');
+    equal((await oManager.post('/api/admin/demo-resident/switch-off', {})).status, 200, 'demo off again');
+  } finally {
+    for (const k of ['ICICI_PG_MID', 'ICICI_PG_AGG_ID', 'ICICI_PG_KEY', 'ICICI_PG_URL', 'ICICI_PG_MODE']) {
+      if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    }
+    bank.close();
+  }
+  equal((await resident.get('/api/pay')).body.gateway.available, false, 'unconfigured: not offered');
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {
