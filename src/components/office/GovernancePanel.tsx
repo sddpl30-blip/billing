@@ -24,7 +24,7 @@ import { NoticesSection } from './governance/NoticesSection';
 import { ReceiptsSection } from './governance/ReceiptsSection';
 import { TaxInvoicesSection } from './governance/TaxInvoicesSection';
 import { BulkEmailSection } from './governance/BulkEmailSection';
-import { DemoResidentSection } from './governance/DemoResidentSection';
+import { DemoReminder, DemoResidentSection } from './governance/DemoResidentSection';
 
 type TabKey = 'rates' | 'settings' | 'periods' | 'corrections' | 'receipts' | 'taxinv' | 'maillog' | 'users' | 'flats' | 'opening' | 'profile' | 'helpdesk' | 'notices' | 'email' | 'demo' | 'password';
 
@@ -65,6 +65,7 @@ export default function GovernancePanel({ ctx }: { ctx: OfficeContext }) {
 
   return (
     <div className="space-y-4">
+      {ctx.can('member.manage') && <DemoReminder ctx={ctx} />}
       <div role="tablist" aria-label="Approvals and admin" className="flex flex-wrap gap-1 pb-1">
         {offered.map(t => (
           <button

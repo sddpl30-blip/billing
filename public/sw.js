@@ -8,7 +8,9 @@
  * server, rather than a browser error page.
  */
 
-const CACHE = 'mani-vista-shell-v1';
+// One cache per build: the page registers this worker as sw.js?v=<build>, so
+// each release installs afresh and 'activate' below deletes every older cache.
+const CACHE = `mani-vista-shell-${new URL(self.location.href).searchParams.get('v') || 'v1'}`;
 const SHELL = ['./', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {

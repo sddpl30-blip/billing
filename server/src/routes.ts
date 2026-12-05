@@ -38,7 +38,7 @@ import {
   payVendor, recordReceipt, remitTds, reverseEntry, tdsQuarter,
 } from './posting';
 import { formatRupees, percentOf } from '../../src/accounting/money';
-import { ownerMailSql } from './contactEmails';
+import { ownerMailSql, recipientsOf } from './contactEmails';
 import { emailTaxInvoice } from './taxInvoiceMail';
 import { issueForPeriod, issueTaxInvoice } from './taxInvoiceIssue';
 import { htmlWithPayButton, payLink } from './residentPay';
@@ -1180,8 +1180,13 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     const rows = await pool.query<{
       id: string; flat_no: string; state: string; proforma_no: string; tax_invoice_no: string | null;
       gross: string; owner: string | null; owner_gstin: string | null; sent: string; last_outcome: string | null;
+      recipients: string | null; outstanding: string;
     }>(
       `SELECT d.id, f.flat_no, d.state, d.proforma_no, d.tax_invoice_no, d.gross::text,
+              (SELECT ${await ownerMailSql(pool)} FROM flat_ownership fo JOIN owners o ON o.id = fo.owner_id
+                WHERE fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL LIMIT 1) AS recipients,
+              COALESCE((SELECT SUM(p.debit - p.credit) FROM journal_postings p
+                         WHERE p.society_id = d.society_id AND p.account_code = '1100' AND p.doc_ref = d.tax_invoice_no), 0)::text AS outstanding,
               (SELECT o.full_name FROM flat_ownership fo JOIN owners o ON o.id = fo.owner_id
                 WHERE fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL LIMIT 1) AS owner,
               ${(await migrationApplied(pool, '016_owner_gstin.sql'))
@@ -1194,6 +1199,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
                   AND a.action = 'tax-invoice.email' ORDER BY a.at DESC LIMIT 1) AS last_outcome
          FROM billing_documents d JOIN flats f ON f.id = d.flat_id
         WHERE d.society_id = $1 AND d.period = $2 AND d.opening_batch_id IS NULL AND d.state <> 'cancelled'
+          AND f.flat_no <> 'DEMO-1'
         ORDER BY f.flat_no`,
       [principal.societyId, period],
     );
@@ -1202,6 +1208,10 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       documentId: r.id, flatNo: r.flat_no, owner: r.owner, state: r.state, proformaNo: r.proforma_no,
       taxInvoiceNo: r.tax_invoice_no, grossPaise: Number(r.gross),
       invoiceType: r.owner_gstin !== null && r.owner_gstin.trim() !== '' ? 'B2B' : 'B2C',
+      gstin: r.owner_gstin !== null && r.owner_gstin.trim() !== '' ? r.owner_gstin.trim() : null,
+      emails: r.recipients === null ? [] : recipientsOf(r.recipients),
+      // For an issued invoice, what is still owed on it; for a bill not yet invoiced, its total.
+      paid: r.state === 'tax-invoice' && Number(r.outstanding) <= 0,
       emailed: Number(r.sent) > 0, lastEmail: r.last_outcome,
     }));
     return ok({
@@ -1214,7 +1224,10 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         notReleased: shaped.filter(r => r.state === 'draft' || r.state === 'approved').length,
         issued: shaped.filter(r => r.state === 'tax-invoice').length,
         emailed: shaped.filter(r => r.state === 'tax-invoice' && r.emailed).length,
+        b2b: shaped.filter(r => r.invoiceType === 'B2B').length,
+        noEmail: shaped.filter(r => r.emails.length === 0).length,
       },
+      emailsHeld: !(await taxIdentityConfirmed(pool, principal.societyId)),
       rows: shaped,
     });
   });

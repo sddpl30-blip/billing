@@ -666,6 +666,9 @@ export interface PeriodTaxInvoiceRow {
   readonly taxInvoiceNo: string | null;
   readonly grossPaise: number;
   readonly invoiceType: 'B2B' | 'B2C';
+  readonly gstin: string | null;
+  readonly emails: string[];
+  readonly paid: boolean;
   readonly emailed: boolean;
   readonly lastEmail: string | null;
 }
@@ -674,7 +677,11 @@ export interface PeriodTaxInvoices {
   readonly period: string;
   readonly mode: 'immediate' | 'approval' | 'on-release';
   readonly gst: { readonly chargeGst: boolean; readonly approved: boolean };
-  readonly counts: { readonly total: number; readonly waiting: number; readonly notReleased: number; readonly issued: number; readonly emailed: number };
+  readonly counts: {
+    readonly total: number; readonly waiting: number; readonly notReleased: number; readonly issued: number;
+    readonly emailed: number; readonly b2b: number; readonly noEmail: number;
+  };
+  readonly emailsHeld: boolean;
   readonly rows: PeriodTaxInvoiceRow[];
 }
 
@@ -692,7 +699,7 @@ export function generatePeriodTaxInvoices(client: ApiClient, period: string): Pr
 export function sendPeriodTaxInvoices(client: ApiClient, period: string): Promise<{
   attempted: number; remaining: number; results: ReadonlyArray<{ documentId: string; outcome: string; note: string }>;
 }> {
-  return client.post(`/api/billing/periods/${encodeURIComponent(period)}/send-tax-invoices`, { limit: 25 });
+  return client.post(`/api/billing/periods/${encodeURIComponent(period)}/send-tax-invoices`, { limit: 40 });
 }
 
 // --- the demo resident for the payment gateway review --------------------------

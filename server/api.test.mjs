@@ -5414,6 +5414,11 @@ await check('a month\'s tax invoices are issued for every flat at once, numbered
   const typeOf = (f) => month.rows.find(r => r.flatNo === f.flatNo).invoiceType;
   equal(typeOf(withGstin), 'B2B', 'GSTIN: B2B');
   equal(typeOf(withoutGstin), 'B2C', 'no GSTIN: B2C');
+  equal(month.counts.b2b, 1, 'one B2B in the preview');
+  equal(month.rows.find(r => r.flatNo === withGstin.flatNo).gstin, GSTIN_C, 'with its GSTIN');
+  truthy(month.rows.every(r => Array.isArray(r.emails)), 'each row lists the e-mail addresses');
+  equal(month.counts.noEmail, month.rows.filter(r => r.emails.length === 0).length, 'and the count of flats without one');
+  truthy(month.rows.every(r => r.flatNo !== 'DEMO-1'), 'the demo flat is never in the list');
 
   // The ledger and the GST register agree with that.
   const reg = (f) => psql(`SELECT supply_type || '|' || COALESCE(counterparty_gstin, '') || '|' || COALESCE(sac_code, '') || '|' || taxable_value || '|' || cgst || '|' || sgst
@@ -5724,6 +5729,10 @@ await check('the demo flat pays through the bank in UAT: signed request, status 
     equal(init.fields.amount, '100.00', 'the amount is the bill, from the server');
     equal(init.fields.merchantId, '100000000007164', 'the merchant id from the environment');
     equal(init.fields.payType, 0, 'payType 0, standard redirection');
+    matches(init.fields.customerEmailID, /^[a-z0-9._-]+@[a-z0-9.-]+$/, 'a plain e-mail address for the bank');
+    const { bankSafeEmail } = await import('../.server-build/server/src/iciciPg.js');
+    equal(bankSafeEmail('Sddpl30+IciciDemo@gmail.com', null), 'sddpl30@gmail.com', 'a +tag is dropped');
+    equal(bankSafeEmail('o\'brien@x.in', 'office@x.in'), 'office@x.in', 'anything else odd falls back');
     equal(init.url, '/tsp/pg/api/v2/initiateSale', 'the UAT path');
     const statusCall = () => seen.find(s => s.url.includes('command'));
     const t1 = txnOf(first.orderId);
