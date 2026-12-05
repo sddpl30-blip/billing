@@ -29,6 +29,7 @@
  * the absence of any cookie handling are what keep it from being a hole.
  */
 
+import { sendDueReminders } from './reminders';
 import { timingSafeEqual } from 'node:crypto';
 import { route, type RouteDefinition } from './http';
 import { ForbiddenError, hasPermission } from './rbac';
@@ -182,6 +183,14 @@ export function createCronRoutes(deps: CronDependencies): RouteDefinition[] {
       }
     }
 
+    // Reminders before a bill's due date, where the society has switched them on.
+    let reminders = { sent: 0, failed: 0, skipped: 0 };
+    try {
+      reminders = await sendDueReminders(pool, email, { today: isoDateInIndia(), origin: config.allowedOrigin });
+    } catch (err) {
+      ctx.log.error('due reminders failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+
     ctx.log.info('scheduled run', {
       worker,
       passes: result.passes,
@@ -200,6 +209,7 @@ export function createCronRoutes(deps: CronDependencies): RouteDefinition[] {
         ...result.totals,
         stoppedBecause: result.stoppedBecause,
         emailsSent,
+        reminders,
         budgetMs,
       },
     };

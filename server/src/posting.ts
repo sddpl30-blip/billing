@@ -500,6 +500,7 @@ export async function convertToTaxInvoice(
   const doc = found.rows[0];
   if (doc === undefined) throw badRequest('No such billing document.');
   if (doc.state === 'tax-invoice') throw conflict('That document is already a tax invoice.');
+  if (doc.flat_no === 'DEMO-1') throw conflict('DEMO-1 is the demo flat for the payment gateway review; it never gets a tax invoice.');
   if (doc.state === 'cancelled') throw conflict('That document was cancelled.');
   if (doc.approved_by === null) {
     throw conflict(

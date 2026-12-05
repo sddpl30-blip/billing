@@ -109,6 +109,7 @@ export function brevoProvider(settings: BrevoSettings, log: Logger): EmailProvid
         to: recipientsOf(message.to).map(email => ({ email })),
         subject: message.subject,
         textContent: message.text,
+        ...(message.html === undefined ? {} : { htmlContent: message.html }),
         ...(message.attachments !== undefined && message.attachments.length > 0
           ? { attachment: message.attachments.map(a => ({ name: a.filename, content: a.body.toString('base64') })) }
           : {}),

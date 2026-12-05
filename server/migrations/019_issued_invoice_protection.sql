@@ -1,4 +1,4 @@
--- Migration 018: an issued tax invoice cannot be changed.
+-- Migration 019: an issued tax invoice cannot be changed.
 --
 -- Once a proforma has become a tax invoice, what makes it that invoice -- its
 -- number, flat, period, dates, amounts, the entry it posted and its lines --

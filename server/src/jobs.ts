@@ -15,6 +15,7 @@
  * committee has to be able to see.
  */
 
+import { payLink } from './residentPay';
 import type { PgPool, Queryable } from './pg';
 import type { Logger } from './logger';
 import type { EmailProvider } from './providers/email';
@@ -392,8 +393,11 @@ const scheduledRelease: Handler = async (job, ctx) => {
               `Flat ${document.flat_no} — ${period}\n` +
               `Proforma: ${document.proforma_no}\n` +
               `Amount: INR ${(Number(document.gross) / 100).toFixed(2)}\n` +
-              `Due: ${document.due_on}\n\n` +
-              'The proforma invoice is attached. A tax invoice is issued when you pay, or on the due date.\n',
+              `Due: ${document.due_on}\n` +
+              (process.env.ALLOWED_ORIGIN === undefined || process.env.ALLOWED_ORIGIN.trim() === ''
+                ? ''
+                : `Pay online (UPI, amount filled in): ${payLink(process.env.ALLOWED_ORIGIN, document.id)}\n`) +
+              '\nThe proforma invoice is attached. A tax invoice is issued when you pay, or on the due date.\n',
           }),
         ],
       );

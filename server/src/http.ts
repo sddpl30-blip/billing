@@ -310,7 +310,20 @@ export function createApp(routes: readonly RouteDefinition[], deps: AppDependenc
         if (Buffer.byteLength(text, 'utf8') > MAX_BODY_BYTES) {
           throw new HttpError(413, `The request body exceeds ${MAX_BODY_BYTES} bytes.`);
         }
-        if (text.trim() !== '') {
+        const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+        if (text.trim() !== '' && contentType.includes('application/x-www-form-urlencoded') && !text.trim().startsWith('{')) {
+          // A bank's page posting the payer back to us sends a plain form.
+          const fields: Record<string, string> = {};
+          for (const pair of text.split('&')) {
+            if (pair === '') continue;
+            const at = pair.indexOf('=');
+            const decode = (v: string): string => decodeURIComponent(v.replace(/\+/g, ' '));
+            try {
+              fields[decode(at < 0 ? pair : pair.slice(0, at))] = at < 0 ? '' : decode(pair.slice(at + 1));
+            } catch { /* a malformed pair is dropped */ }
+          }
+          parsedBody = fields;
+        } else if (text.trim() !== '') {
           try {
             parsedBody = JSON.parse(text);
           } catch {

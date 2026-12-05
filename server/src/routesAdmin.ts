@@ -37,6 +37,7 @@ import { insertFlat, recordHolder, upsertOwner } from './members';
 import { formatRupees } from '../../src/accounting/money';
 import { gstHalf } from '../../src/accounting/transactions';
 import { isoDateInIndia } from '../../src/accounting/clock';
+import { createDemoResident, demoResidentState, switchOffDemoResident } from './demoResident';
 
 export interface AdminRouteDependencies {
   readonly pool: PgPool;
@@ -771,6 +772,43 @@ export function createAdminRoutes(deps: AdminRouteDependencies): RouteDefinition
     return ok({ email, flat: flat.flat_no, note: `${email} (flat ${flat.flat_no}) is off the block-list. If the address is wrong it will bounce and be blocked again, so correct it first. Press Resend bill to send the bill.` });
   });
 
+  // --- the demo resident shown to the payment gateway (ICICI) -----------------
+
+  const demoResident = route('GET', '/api/admin/demo-resident', async (ctx) => {
+    const principal = need(ctx, 'member.manage');
+    return ok(await demoResidentState(pool, principal.societyId));
+  });
+
+  const makeDemoResident = route('POST', '/api/admin/demo-resident', async (ctx) => {
+    const principal = need(ctx, 'member.manage');
+    const input = ctx.body(v.object({ email: v.email() }));
+    const result = await pool.transaction(async (tx) => {
+      const done = await createDemoResident(tx, {
+        societyId: principal.societyId, email: input.email, byUser: principal.userId, today: today(),
+      });
+      await audit(tx, {
+        societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+        action: 'demo.create', subjectTable: 'flats', subjectId: 'DEMO-1',
+        detail: { email: input.email.trim().toLowerCase(), billCreated: done.created }, requestId: ctx.requestId,
+      });
+      return { ...done, state: await demoResidentState(tx, principal.societyId) };
+    });
+    return ok(result);
+  });
+
+  const removeDemoResident = route('POST', '/api/admin/demo-resident/switch-off', async (ctx) => {
+    const principal = need(ctx, 'member.manage');
+    const result = await pool.transaction(async (tx) => {
+      const done = await switchOffDemoResident(tx, principal.societyId, today());
+      await audit(tx, {
+        societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+        action: 'demo.remove', subjectTable: 'flats', subjectId: 'DEMO-1', detail: done, requestId: ctx.requestId,
+      });
+      return { ...done, state: await demoResidentState(tx, principal.societyId) };
+    });
+    return ok(result);
+  });
+
   /** Whether migration 011 (linked sign-in addresses) is applied. */
   const hasLoginEmails = async (q: Queryable): Promise<boolean> =>
     ['t', 'true'].includes((await q.query<{ present: string }>(
@@ -1327,7 +1365,7 @@ export function createAdminRoutes(deps: AdminRouteDependencies): RouteDefinition
     issueNote, listNotes,
     queueNotices, listNotifications,
     listUsers, addUser, setRoles, deactivateUser, changeUserEmail, setUserPassword,
-    sendWelcome, sendNow, mailLog, blockedOwners, unblockOwner, addLoginEmail, removeLoginEmail,
+    sendWelcome, sendNow, mailLog, blockedOwners, unblockOwner, demoResident, makeDemoResident, removeDemoResident, addLoginEmail, removeLoginEmail,
     addFlat, setOwner,
   ];
 }

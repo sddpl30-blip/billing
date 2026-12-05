@@ -1,97 +1,63 @@
--- Applies migration 018 (an issued tax invoice cannot be changed) to a database
+-- Applies migration 018 (online payment orders, ICICI gateway) to a database
 -- that already has 001–017. Run it once in Neon's SQL Editor, on the
 -- societybooks database. It records itself in schema_migrations with the
 -- checksum the migration runner computes.
 --
--- GENERATED from server/migrations/018_issued_invoice_protection.sql. Do not edit.
+-- GENERATED from server/migrations/018_payment_orders.sql. Do not edit.
 
--- Migration 018: an issued tax invoice cannot be changed.
+-- Migration 018: online payment orders (ICICI payment gateway).
 --
--- Once a proforma has become a tax invoice, what makes it that invoice -- its
--- number, flat, period, dates, amounts, the entry it posted and its lines --
--- is fixed. The only thing that may still happen to it is cancellation, which
--- the books answer with a credit note. A mistake is corrected by a credit or
--- debit note, never by editing the invoice. The stored copy of the PDF
--- (generated_documents) is fixed too, and cannot be deleted.
+-- One row per attempt to pay online: our order number (merchantTxnNo), the
+-- flat, the amount taken from the bill (never from the browser), and where it
+-- has got to. Every message to and from the bank is kept in
+-- payment_gateway_events, raw, with whether its signature checked out.
+-- Nothing is ever deleted.
 --
--- This was already how the application behaved. It is now enforced by the
--- database as well, so no route, script or manual statement can quietly
--- rewrite a document that has gone to an owner. Opening dues brought forward
--- are not tax invoices and are left alone (they have their own correction).
+-- In UAT (the bank's test environment) an order never becomes a receipt: test
+-- money must not reach the books. The mode is stored on each order.
 
 BEGIN;
 
-CREATE OR REPLACE FUNCTION protect_issued_tax_invoice() RETURNS TRIGGER AS $$
-BEGIN
-  IF OLD.state = 'tax-invoice' AND OLD.opening_batch_id IS NULL THEN
-    IF NEW.state NOT IN ('tax-invoice', 'cancelled') THEN
-      RAISE EXCEPTION 'tax invoice % cannot go back to %; cancel it and raise a credit note', OLD.tax_invoice_no, NEW.state;
-    END IF;
-    IF NEW.tax_invoice_no IS DISTINCT FROM OLD.tax_invoice_no
-       OR NEW.proforma_no IS DISTINCT FROM OLD.proforma_no
-       OR NEW.flat_id IS DISTINCT FROM OLD.flat_id
-       OR NEW.period IS DISTINCT FROM OLD.period
-       OR NEW.issued_on IS DISTINCT FROM OLD.issued_on
-       OR NEW.due_on IS DISTINCT FROM OLD.due_on
-       OR NEW.converted_on IS DISTINCT FROM OLD.converted_on
-       OR NEW.gross IS DISTINCT FROM OLD.gross
-       OR NEW.estimated_tax IS DISTINCT FROM OLD.estimated_tax
-       OR NEW.posted_entry_id IS DISTINCT FROM OLD.posted_entry_id THEN
-      RAISE EXCEPTION 'tax invoice % has been issued and cannot be changed; correct it with a credit or debit note', OLD.tax_invoice_no;
-    END IF;
-  END IF;
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
+CREATE TABLE payment_orders (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  society_id       UUID NOT NULL REFERENCES societies(id) ON DELETE RESTRICT,
+  flat_id          UUID NOT NULL REFERENCES flats(id) ON DELETE RESTRICT,
+  merchant_txn_no  TEXT NOT NULL UNIQUE,
+  amount_paise     BIGINT NOT NULL CHECK (amount_paise > 0),
+  mode             TEXT NOT NULL CHECK (mode IN ('uat', 'live')),
+  state            TEXT NOT NULL DEFAULT 'created'
+                   CHECK (state IN ('created', 'pending', 'success', 'failed')),
+  gateway_txn_id   TEXT,
+  response_code    TEXT,
+  response_text    TEXT,
+  consent_at       TIMESTAMPTZ NOT NULL,
+  created_by       UUID REFERENCES users(id),
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  payment_id       UUID REFERENCES payments(id),
+  CHECK (mode = 'live' OR payment_id IS NULL)
+);
 
-CREATE TRIGGER billing_documents_issued_fixed
-  BEFORE UPDATE ON billing_documents
-  FOR EACH ROW EXECUTE FUNCTION protect_issued_tax_invoice();
+CREATE INDEX payment_orders_by_flat ON payment_orders (society_id, flat_id, created_at DESC);
+CREATE INDEX payment_orders_open ON payment_orders (state, created_at) WHERE state IN ('created', 'pending');
 
-CREATE OR REPLACE FUNCTION protect_issued_invoice_lines() RETURNS TRIGGER AS $$
-DECLARE
-  doc UUID;
-  issued BOOLEAN;
-BEGIN
-  doc := CASE WHEN TG_OP = 'INSERT' THEN NEW.document_id ELSE OLD.document_id END;
-  SELECT (d.tax_invoice_no IS NOT NULL AND d.opening_batch_id IS NULL AND d.state IN ('tax-invoice', 'cancelled'))
-    INTO issued FROM billing_documents d WHERE d.id = doc;
-  IF COALESCE(issued, false) THEN
-    RAISE EXCEPTION 'the lines of an issued tax invoice cannot be changed; correct it with a credit or debit note';
-  END IF;
-  RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
-END;
-$$ LANGUAGE plpgsql;
+CREATE TABLE payment_gateway_events (
+  id         BIGSERIAL PRIMARY KEY,
+  order_id   UUID REFERENCES payment_orders(id) ON DELETE RESTRICT,
+  kind       TEXT NOT NULL CHECK (kind IN ('initiate', 'return', 'status', 'unmatched')),
+  verified   BOOLEAN NOT NULL,
+  payload    JSONB NOT NULL,
+  at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
-CREATE TRIGGER billing_document_lines_issued_fixed
-  BEFORE INSERT OR UPDATE OR DELETE ON billing_document_lines
-  FOR EACH ROW EXECUTE FUNCTION protect_issued_invoice_lines();
+CREATE INDEX payment_gateway_events_by_order ON payment_gateway_events (order_id, at);
 
-CREATE OR REPLACE FUNCTION protect_stored_documents() RETURNS TRIGGER AS $$
-BEGIN
-  IF TG_OP = 'DELETE' THEN
-    IF OLD.kind IN ('tax-invoice', 'credit-note', 'debit-note', 'receipt') THEN
-      RAISE EXCEPTION 'a stored % cannot be deleted', OLD.kind;
-    END IF;
-    RETURN OLD;
-  END IF;
-  IF OLD.kind IN ('tax-invoice', 'credit-note', 'debit-note', 'receipt')
-     AND (NEW.render_payload IS DISTINCT FROM OLD.render_payload
-          OR NEW.sha256 IS DISTINCT FROM OLD.sha256
-          OR NEW.kind IS DISTINCT FROM OLD.kind
-          OR NEW.document_id IS DISTINCT FROM OLD.document_id
-          OR NEW.payment_id IS DISTINCT FROM OLD.payment_id
-          OR NEW.adjustment_id IS DISTINCT FROM OLD.adjustment_id) THEN
-    RAISE EXCEPTION 'a stored % cannot be changed', OLD.kind;
-  END IF;
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
+CREATE RULE payment_orders_no_delete AS ON DELETE TO payment_orders DO INSTEAD NOTHING;
+CREATE RULE payment_gateway_events_no_delete AS ON DELETE TO payment_gateway_events DO INSTEAD NOTHING;
 
-CREATE TRIGGER generated_documents_fixed
-  BEFORE UPDATE OR DELETE ON generated_documents
-  FOR EACH ROW EXECUTE FUNCTION protect_stored_documents();
+COMMENT ON TABLE payment_orders IS
+  'An attempt to pay online. In UAT it never becomes a receipt. Kept for ever.';
 
-INSERT INTO schema_migrations (version, checksum) VALUES ('018_issued_invoice_protection.sql', 'e32fbe1cb230e0ba');
+INSERT INTO schema_migrations (version, checksum) VALUES ('018_payment_orders.sql', '28d79ba4041b1181');
 
 COMMIT;

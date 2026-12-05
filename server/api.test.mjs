@@ -5510,6 +5510,277 @@ await check('the series stem: a prefix with a slash gives MVRA/TI/2026-27, one w
   }
 });
 
+suite('demo resident for the payment gateway review');
+
+await check('one button makes DEMO-1 with an INR 100 bill that stays out of the books, cannot be paid or invoiced, and can be switched off', async () => {
+  const before = (await oManager.get('/api/admin/demo-resident')).body;
+  equal(before.exists, false, 'none yet');
+  equal((await oTreasurer.post('/api/admin/demo-resident', { email: `demo-x@${oDomain}` })).status, 403, 'only those who manage members');
+  const taken = await oManager.post('/api/admin/demo-resident', { email: `treasurer@${oDomain}` });
+  equal(taken.status, 400, 'a real account\'s address is refused');
+  const postingsBefore = oCount(`SELECT count(*) FROM journal_postings WHERE society_id = '${oFixture.societyId}';`);
+
+  const email = `icici-demo-${oStamp}@${oDomain}`;
+  const made = await oManager.post('/api/admin/demo-resident', { email });
+  equal(made.status, 200, `made ${JSON.stringify(made.body).slice(0, 200)}`);
+  equal(made.body.created, true, 'the bill was made');
+  equal(made.body.state.active, true, 'and it is on');
+  equal(made.body.state.email, email, 'with the demo e-mail');
+  const bill = psql(`SELECT d.period || '|' || d.gross || '|' || d.due_on || '|' || d.state || '|' || COALESCE(f.billing_area_sqft::text, 'no area')
+    FROM billing_documents d JOIN flats f ON f.id = d.flat_id WHERE f.society_id = '${oFixture.societyId}' AND f.flat_no = 'DEMO-1' AND d.state <> 'cancelled';`).out;
+  equal(bill, 'Mar 2026|10000|2099-12-31|released|no area', 'INR 100, due 2099, a month before the portal, the flat without an area');
+  equal(oCount(`SELECT count(*) FROM journal_postings WHERE society_id = '${oFixture.societyId}';`), postingsBefore, 'nothing posted to the books');
+  equal(psql(`SELECT count(*) FROM users u JOIN user_roles r ON r.user_id = u.id WHERE u.email = '${email}' AND r.role = 'resident' AND u.password_hash IS NULL;`).out, '1', 'a resident login by code only');
+  equal((await oManager.post('/api/admin/demo-resident', { email })).body.created, false, 'pressing again makes nothing new');
+
+  const demoFlat = psql(`SELECT id FROM flats WHERE society_id = '${oFixture.societyId}' AND flat_no = 'DEMO-1';`).out;
+  const docId = psql(`SELECT id FROM billing_documents WHERE flat_id = '${demoFlat}' AND state = 'released';`).out;
+  const pay = await oManager.post('/api/payments', { flatId: demoFlat, amountPaise: 10_000, receivedOn: '2026-11-30', method: 'upi', instrumentRef: 'DEMO' },
+    { 'Idempotency-Key': `demo-pay-${oStamp}` });
+  equal(pay.status, 400, 'no payment can be recorded against it');
+  const conv = await oTreasurer.post(`/api/billing/documents/${docId}/convert`, { on: '2026-11-30', because: 'manual' });
+  equal(conv.status, 409, 'and it never becomes a tax invoice');
+  const run = await oManager.post('/api/billing/run', { period: 'Jan 2027', issuedOn: '2027-01-01', flatIds: [demoFlat] });
+  truthy(/DEMO-1|no billing area|area/i.test(JSON.stringify(run.body)), `monthly billing skips it (${JSON.stringify(run.body).slice(0, 160)})`);
+  equal(oCount(`SELECT count(*) FROM billing_documents WHERE flat_id = '${demoFlat}' AND period = 'Jan 2027';`), 0, 'no bill made for it');
+
+  const off = await oManager.post('/api/admin/demo-resident/switch-off', {});
+  equal(off.status, 200, 'switched off');
+  equal(off.body.state.active, false, 'the login is off');
+  equal(psql(`SELECT state FROM billing_documents WHERE id = '${docId}';`).out, 'cancelled', 'the bill is cancelled');
+  equal(psql(`SELECT is_active::text FROM users WHERE email = '${email}';`).out, 'false', 'the account is off');
+  equal(oCount(`SELECT count(*) FROM audit_log WHERE society_id = '${oFixture.societyId}' AND action IN ('demo.create', 'demo.remove');`) >= 3, true, 'on the audit trail');
+  equal(oCount(`SELECT count(*) FROM journal_postings WHERE society_id = '${oFixture.societyId}';`), postingsBefore, 'still nothing in the books');
+});
+
+suite('resident pay screen: dues, UPI, "I have paid", reminders');
+
+await check('the resident sees what they owe, reports a UPI payment, is told not to pay again, and sees it confirmed once the office records it', async () => {
+  const r = await resident.get('/api/pay');
+  equal(r.status, 200, `pay ${JSON.stringify(r.body).slice(0, 200)}`);
+  equal(r.body.flatNo, 'B-204', 'their own flat');
+  const sum = r.body.items.reduce((a, i) => a + i.amountPaise, 0);
+  equal(r.body.duePaise, Math.max(0, sum - r.body.advancePaise), 'dues are the bills less any advance');
+  equal(r.body.pending, null, 'nothing reported yet');
+
+  const other = fixture.flats.find(f => f.flatNo === 'A-101');
+  equal((await resident.get(`/api/pay?flatId=${other.id}`)).status, 403, 'not another flat');
+
+  const reported = await resident.post('/api/pay/report', { amountPaise: 50_000, reference: '431234567890' });
+  equal(reported.status, 200, `report ${JSON.stringify(reported.body).slice(0, 200)}`);
+  matches(reported.body.ticketNo, /^TKT-/, 'a Billing query for the office');
+  equal(reported.body.state.pending.amountPaise, 50_000, 'with the amount');
+  equal(reported.body.state.pending.reference, '431234567890', 'and the UPI reference');
+  const again = await resident.post('/api/pay/report', { amountPaise: 50_000 });
+  equal(again.status, 409, 'a second report is refused');
+  matches(again.body.message, /do not pay again/i, 'and says so');
+  const ticket = psql(`SELECT category || '|' || state FROM tickets WHERE ticket_no = '${reported.body.ticketNo}' AND society_id = '${fixture.societyId}';`).out;
+  equal(ticket, 'billing|open', 'it is in the helpdesk');
+
+  // The office records the receipt: the report is then confirmed.
+  const b204 = fixture.flats.find(f => f.flatNo === 'B-204');
+  const paid = await manager.post('/api/payments', {
+    flatId: b204.id, amountPaise: 50_000, receivedOn: '2026-12-01', method: 'upi', instrumentRef: '431234567890',
+  }, { 'Idempotency-Key': `resident-pay-${stamp}` });
+  equal(paid.status, 201, `receipt ${JSON.stringify(paid.body).slice(0, 200)}`);
+  const after = (await resident.get('/api/pay')).body;
+  equal(after.pending, null, 'confirmed once the receipt is recorded');
+  equal(after.lastReceipt.amountPaise, 50_000, 'and the receipt is shown');
+});
+
+await check('the bill e-mail link and button open the bill; a reminder goes once, a few days before the due date, only when switched on', async () => {
+  const { payLink, htmlWithPayButton } = await import('../.server-build/server/src/residentPay.js');
+  const { sendDueReminders } = await import('../.server-build/server/src/reminders.js');
+  const { isoDateInIndia } = await import('../.server-build/src/accounting/clock.js');
+  equal(payLink('https://portal.example/', 'abc'), 'https://portal.example/?pay=abc', 'the link');
+  matches(htmlWithPayButton('Hello <you>\n\nBye', 'https://x/?pay=1'), /href="https:\/\/x\/\?pay=1"[^>]*>Pay online<\/a>.*Hello &lt;you&gt;/s, 'a button, the text escaped');
+
+  const sent = [];
+  const fake = { name: 'fake', delivers: true, async send(m) { sent.push(m); return { provider: 'fake', providerMessageId: String(sent.length) }; } };
+  const pool = new PgPool(connectionFromEnv(process.env));
+  try {
+    const today = isoDateInIndia();
+    // A released bill whose owner has an e-mail address: a bill with no address is skipped, by design.
+    const doc = psql(`SELECT d.id FROM billing_documents d JOIN flats f ON f.id = d.flat_id
+      JOIN flat_ownership fo ON fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL
+      JOIN owners o ON o.id = fo.owner_id
+      WHERE d.society_id = '${fixture.societyId}' AND d.state = 'released' AND d.opening_batch_id IS NULL
+        AND d.tax_invoice_no IS NULL AND coalesce(btrim(o.email), '') <> ''
+      ORDER BY d.issued_on, d.id LIMIT 1;`).out;
+    truthy(doc !== '', 'a released bill to remind about');
+    const moved = psql(`UPDATE billing_documents SET issued_on = '${today}'::date, due_on = '${today}'::date + 3 WHERE id = '${doc}';`);
+    equal(moved.ok, true, `its due date set three days out ${moved.out}`);
+    await sendDueReminders(pool, fake, { today, origin: 'https://portal.example' });
+    equal(sent.filter(m => m.text.includes(`?pay=${doc}`)).length, 0, 'off by default: nothing sent');
+    psql(`INSERT INTO society_settings (society_id, key, value) VALUES ('${fixture.societyId}', 'billing.reminderDaysBefore', '3'::jsonb)
+          ON CONFLICT (society_id, key) DO UPDATE SET value = EXCLUDED.value;`);
+    await sendDueReminders(pool, fake, { today, origin: 'https://portal.example' });
+    const mine = sent.filter(m => m.text.includes(`?pay=${doc}`));
+    equal(mine.length, 1, 'switched on: one reminder');
+    matches(mine[0].subject, /^Reminder: maintenance due on/, 'the subject');
+    matches(mine[0].html, />Pay online</, 'with the button');
+    await sendDueReminders(pool, fake, { today, origin: 'https://portal.example' });
+    equal(sent.filter(m => m.text.includes(`?pay=${doc}`)).length, 1, 'never twice for one bill');
+  } finally {
+    psql(`DELETE FROM society_settings WHERE society_id = '${fixture.societyId}' AND key = 'billing.reminderDaysBefore';`);
+    await pool.end();
+  }
+});
+
+suite('online payment through the bank (ICICI UAT), against a stand-in for the bank');
+
+await check('the demo flat pays through the bank in UAT: signed request, status confirmed by the bank, tampering and mismatches refused, nothing reaches the books', async () => {
+  const { createServer } = await import('node:http');
+  const { secureHash } = await import('../.server-build/server/src/iciciPg.js');
+  const { hashPassword } = await import('../.server-build/server/src/security.js');
+  const KEY = 'test-key-not-a-real-one';
+  // The bank, as the code expects it to behave.
+  const seen = [];
+  const outcome = new Map();   // merchantTxnNo -> { txnStatus, amount }
+  const bank = createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      const fields = req.url.includes('initiateSale') ? JSON.parse(body) : Object.fromEntries(new URLSearchParams(body));
+      const goodHash = fields.secureHash === secureHash(fields, KEY);
+      seen.push({ url: req.url, fields, goodHash });
+      let reply;
+      if (!goodHash) reply = { responseCode: 'P1006', respDescription: 'Invalid secure hash' };
+      else if (req.url.includes('initiateSale')) reply = { responseCode: 'R1000', redirectURI: 'https://bank.example/pay', tranCtx: `ctx-${fields.merchantTxnNo}` };
+      else {
+        const o = outcome.get(fields.merchantTxnNo) ?? { txnStatus: 'PEN', amount: '0.00' };
+        reply = { responseCode: '0000', merchantTxnNo: fields.merchantTxnNo, txnID: `T${fields.merchantTxnNo}`, txnStatus: o.txnStatus,
+          txnResponseCode: o.txnStatus === 'SUC' ? '0000' : '0039', amount: o.amount };
+        reply.secureHash = secureHash(reply, KEY);
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(reply));
+    });
+  });
+  await new Promise(r => bank.listen(0, '127.0.0.1', r));
+  const saved = { ...process.env };
+  Object.assign(process.env, {
+    ICICI_PG_MID: '100000000007164', ICICI_PG_AGG_ID: 'A100000000007164', ICICI_PG_KEY: KEY,
+    ICICI_PG_URL: `http://127.0.0.1:${bank.address().port}`, ICICI_PG_MODE: 'uat',
+  });
+  try {
+    // The demo resident, with a password for this check only.
+    const email = `icici-uat-${oStamp}@${oDomain}`;
+    equal((await oManager.post('/api/admin/demo-resident', { email })).status, 200, 'demo resident on');
+    psql(`UPDATE users SET password_hash = '${hashPassword(PASSWORD)}' WHERE email = '${email}';`);
+    const demo = new Client(base);
+    await demo.signIn(email, PASSWORD);
+    const flatId = psql(`SELECT id FROM flats WHERE society_id = '${oFixture.societyId}' AND flat_no = 'DEMO-1';`).out;
+    const books = () => oCount(`SELECT count(*) FROM journal_postings WHERE society_id = '${oFixture.societyId}';`);
+    const receipts = () => oCount(`SELECT count(*) FROM payments WHERE flat_id = '${flatId}';`);
+    const booksBefore = books(); const receiptsBefore = receipts();
+
+    const pay = (await demo.get('/api/pay')).body;
+    equal(pay.gateway.available, true, 'offered to the demo flat');
+    equal(pay.gateway.mode, 'uat', 'in UAT');
+    equal((await resident.get('/api/pay')).body.gateway.available, false, 'not to a real flat in UAT');
+
+    equal((await demo.post('/api/pay/online/order', { consent: false })).status, 400, 'the consent tick is required by the server');
+
+    const returnWith = async (fields) => fetch(`${base}/api/pay/online/return`, {
+      method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(fields).toString(),
+    });
+    const order = async () => {
+      const r = await demo.post('/api/pay/online/order', { consent: true });
+      equal(r.status, 200, `order ${JSON.stringify(r.body).slice(0, 200)}`);
+      return r.body;
+    };
+    const txnOf = (orderId) => psql(`SELECT merchant_txn_no FROM payment_orders WHERE id = '${orderId}';`).out;
+    const stateOf = (orderId) => psql(`SELECT state FROM payment_orders WHERE id = '${orderId}';`).out;
+    const signed = (fields) => ({ ...fields, secureHash: secureHash(fields, KEY) });
+
+    // 1. Success, confirmed by the bank's status API.
+    const first = await order();
+    matches(first.redirectUrl, /^https:\/\/bank\.example\/pay\?tranCtx=ctx-MV/, 'sent to the bank with its context');
+    const init = seen.find(s => s.url.includes('initiateSale'));
+    equal(init.goodHash, true, 'the request is signed');
+    equal(init.fields.amount, '100.00', 'the amount is the bill, from the server');
+    equal(init.fields.merchantId, '100000000007164', 'the merchant id from the environment');
+    equal(init.fields.payType, 0, 'payType 0, standard redirection');
+    equal(init.url, '/tsp/pg/api/v2/initiateSale', 'the UAT path');
+    const statusCall = () => seen.find(s => s.url.includes('command'));
+    const t1 = txnOf(first.orderId);
+    outcome.set(t1, { txnStatus: 'SUC', amount: '100.00' });
+    const r1 = await returnWith(signed({ merchantTxnNo: t1, responseCode: '0000', amount: '100.00' }));
+    equal(r1.status, 303, 'the payer is sent on');
+    matches(r1.headers.get('location'), new RegExp(`/\\?payStatus=${first.orderId}$`), 'to the status screen');
+    equal(stateOf(first.orderId), 'success', 'paid, on the bank\'s word');
+    equal(statusCall().fields.transactionType, 'STATUS', 'asked with STATUS');
+    equal(statusCall().fields.merchantTxnNo, statusCall().fields.originalTxnNo, 'merchantTxnNo is the original, as the spec says');
+    const view = (await demo.get(`/api/pay/online/orders/${first.orderId}`)).body;
+    equal(view.state, 'success', 'the status screen says so');
+    await returnWith(signed({ merchantTxnNo: t1, responseCode: '0000', amount: '100.00' }));
+    equal(stateOf(first.orderId), 'success', 'a repeated return changes nothing');
+
+    // A refusal by the bank shows the bank's own code on the screen.
+    process.env.ICICI_PG_KEY = 'not-the-bank-key';
+    const refused = await demo.post('/api/pay/online/order', { consent: true });
+    process.env.ICICI_PG_KEY = KEY;
+    equal(refused.status, 409, 'the bank refused');
+    matches(refused.body.message, /P1006 Invalid secure hash/, 'and the screen says why, in the bank\'s words');
+
+    // 2. A return claiming success with a forged signature: the bank says pending, so pending.
+    const second = await order();
+    const t2 = txnOf(second.orderId);
+    outcome.set(t2, { txnStatus: 'PEN', amount: '100.00' });
+    await returnWith({ merchantTxnNo: t2, responseCode: '0000', amount: '100.00', secureHash: 'forged' });
+    equal(stateOf(second.orderId), 'pending', 'a forged success is not believed');
+    equal(psql(`SELECT verified::text FROM payment_gateway_events WHERE order_id = '${second.orderId}' AND kind = 'return';`).out, 'false', 'and is recorded as unverified');
+    // While one is being confirmed, no second order.
+    equal((await demo.post('/api/pay/online/order', { consent: true })).status, 409, 'no second payment while one is pending');
+    // 3. The bank then rejects it.
+    outcome.set(t2, { txnStatus: 'REJ', amount: '100.00' });
+    equal((await demo.get(`/api/pay/online/orders/${second.orderId}`)).body.state, 'failed', 'the status screen asks the bank again: failed');
+
+    // 4. The bank says paid, but a different amount: never settled as paid.
+    const third = await order();
+    const t3 = txnOf(third.orderId);
+    outcome.set(t3, { txnStatus: 'SUC', amount: '99.00' });
+    await returnWith(signed({ merchantTxnNo: t3, responseCode: '0000', amount: '99.00' }));
+    equal(stateOf(third.orderId), 'pending', 'an amount mismatch is held, not paid');
+    truthy(oCount(`SELECT count(*) FROM payment_gateway_events WHERE order_id = '${third.orderId}' AND payload ? 'mismatch';`) === 1, 'and kept as an exception');
+    psql(`UPDATE payment_orders SET state = 'failed' WHERE id = '${third.orderId}';`);
+
+    // 5. The bank's Payment Advice (server to server, JSON), with no return by the payer.
+    const fourth = await order();
+    const t4 = txnOf(fourth.orderId);
+    outcome.set(t4, { txnStatus: 'SUC', amount: '100.00' });
+    const advised = await fetch(`${base}/api/pay/online/advice`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(signed({ merchantTxnNo: t4, responseCode: '0000', amount: '100.00', txnID: 'T4' })),
+    });
+    equal(advised.status, 200, 'the advice is acknowledged with a 200');
+    equal(stateOf(fourth.orderId), 'success', 'and settles the order through the status API');
+    const { outcomeOf } = await import('../.server-build/server/src/iciciPg.js');
+    equal(outcomeOf({ responseCode: 'P0030' }), 'pending', 'awaiting the payer is pending, never failed');
+    equal(outcomeOf({ txnStatus: 'REQ', txnResponseCode: '' }), 'pending', 'REQ is still in process');
+    equal(outcomeOf({ responseCode: '039' }), 'failed', '039 is rejected');
+    equal(outcomeOf({ responseCode: '000', txnStatus: 'REJ' }), 'failed', 'txnStatus decides over the request code');
+
+    // 6. A reply about an order we never made.
+    const r5 = await returnWith(signed({ merchantTxnNo: `NOTOURS${oStamp}`, responseCode: '0000' }));
+    matches(r5.headers.get('location'), /payStatus=unknown$/, 'an unknown order goes to "we could not match it"');
+    truthy(oCount(`SELECT count(*) FROM payment_gateway_events WHERE kind = 'unmatched' AND payload->>'merchantTxnNo' = 'NOTOURS${oStamp}';`) === 1, 'and is kept');
+
+    // UAT never touches the books.
+    equal(books(), booksBefore, 'no ledger entry from any UAT payment');
+    equal(receipts(), receiptsBefore, 'and no receipt');
+    equal((await oManager.post('/api/admin/demo-resident/switch-off', {})).status, 200, 'demo off again');
+  } finally {
+    for (const k of ['ICICI_PG_MID', 'ICICI_PG_AGG_ID', 'ICICI_PG_KEY', 'ICICI_PG_URL', 'ICICI_PG_MODE']) {
+      if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    }
+    bank.close();
+  }
+  equal((await resident.get('/api/pay')).body.gateway.available, false, 'unconfigured: not offered');
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {

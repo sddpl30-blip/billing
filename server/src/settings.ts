@@ -105,6 +105,7 @@ export const SETTING_KEYS = {
   FUNDS_THROUGH_INCOME: 'accounting.sinkingFundThroughIncome',
   ARREARS_LABEL_DATE: 'billing.arrearsLabelDate',
   CONVERSION_MODE: 'billing.conversionMode',
+  REMINDER_DAYS: 'billing.reminderDaysBefore',
 } as const;
 
 /**
@@ -245,6 +246,17 @@ export type ConversionMode = 'immediate' | 'approval' | 'on-release';
 export async function conversionMode(tx: Queryable, societyId: string): Promise<ConversionMode> {
   const row = await readOne(tx, societyId, SETTING_KEYS.CONVERSION_MODE);
   return row?.value === 'approval' ? 'approval' : row?.value === 'on-release' ? 'on-release' : 'immediate';
+}
+
+/**
+ * How many days before a bill's due date its owner is e-mailed a reminder, or
+ * null for none (the default). A working procedure, not a tax figure, so it is
+ * read without a sign-off.
+ */
+export async function reminderDaysBefore(tx: Queryable, societyId: string): Promise<number | null> {
+  const row = await readOne(tx, societyId, SETTING_KEYS.REMINDER_DAYS);
+  const value = row?.value;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 15 ? value : null;
 }
 
 export async function dueDays(tx: Queryable, societyId: string): Promise<number> {
