@@ -76,6 +76,33 @@ export interface InvoicePayload {
    * stored copy, without it, keeps rendering in the layout it was issued in.
    */
   readonly pi?: ProformaDetails;
+  /**
+   * What the association's tax invoice format prints: letterhead, supply
+   * details, per-line tax, the PI it was raised from. Present on tax invoices
+   * generated since that format; an invoice stored without it keeps rendering
+   * in the layout it was issued in.
+   */
+  readonly ti?: TaxInvoiceDetails;
+}
+
+export interface TaxInvoiceDetails {
+  readonly societyName: string;
+  readonly address: string | null;
+  readonly pan: string | null;
+  readonly tan: string | null;
+  readonly contactEmail: string | null;
+  /** B2B when the owner has a GSTIN on record, B2C otherwise. */
+  readonly invoiceType: 'B2B' | 'B2C';
+  readonly project: string;
+  readonly areaSqft: number | null;
+  readonly invoiceDate: string;
+  readonly periodFrom: string;
+  readonly periodTo: string;
+  readonly referencePiDate: string;
+  readonly hsn: string;
+  readonly items: ReadonlyArray<{ readonly label: string; readonly basic: number; readonly tax: number; readonly taxable: boolean }>;
+  /** Why no GST is on this invoice, when there is none. */
+  readonly noGstReason: string | null;
 }
 
 export interface ProformaDetails {
@@ -157,6 +184,9 @@ function footer(page: PdfPage, note: string): void {
 }
 
 export function renderInvoice(stored: InvoicePayload): Buffer {
+  if (stored.kind === 'tax-invoice' && stored.ti !== undefined && stored.openingLabel === undefined) {
+    return renderTaxInvoiceInAssociationFormat(stored, stored.ti);
+  }
   if (stored.kind === 'proforma' && stored.pi !== undefined && stored.openingLabel === undefined) {
     return renderProformaInvoice(stored, stored.pi);
   }
@@ -447,6 +477,194 @@ function renderProformaInvoice(payload: InvoicePayload, pi: ProformaDetails): Bu
   });
 }
 
+
+/** 2026-10-01 as 01 Oct 2026. */
+const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const longDate = (iso: string): string => `${iso.slice(8, 10)} ${MONTH_SHORT[Number(iso.slice(5, 7)) - 1]} ${iso.slice(0, 4)}`;
+
+/**
+ * A tax invoice in the association's own format, from its Word template: the
+ * letterhead; invoice number, date and due date; bill-to and the supply
+ * details (including B2B or B2C and the proforma it was raised from); one row
+ * per service with HSN, period, basic, tax and total; taxable value, CGST,
+ * SGST and the total; the amount in words; notes and the signatory.
+ */
+function renderTaxInvoiceInAssociationFormat(payload: InvoicePayload, ti: TaxInvoiceDetails): Buffer {
+  const page = new PdfPage(A4, 40);
+  const left = page.margin;
+  const right = page.size.widthPt - page.margin;
+  const width = right - left;
+  const logo = societyLogo(ti.societyName);
+
+  page.text('TAX INVOICE', { x: left + width / 2 - textWidth('TAX INVOICE', 14, 'bold') / 2, size: 14, face: 'bold' });
+  page.down(14);
+  if (payload.society.mode === 'demo') {
+    page.textRight('DEMONSTRATION DATA - NOT A VALID DOCUMENT', right, { size: 8, face: 'bold', grey: 0.35 });
+    page.down(10);
+  }
+
+  // Letterhead.
+  const headTop = page.cursor;
+  const headHeight = 92;
+  page.frame(left, headTop - headHeight, width, headHeight);
+  const textX = logo === null ? left + 10 : left + 96;
+  if (logo !== null) page.image('Logo', left + 8, headTop - headHeight + 6, 80, 80);
+  let y = headTop - 18;
+  const heading = ti.societyName.includes('(')
+    ? ti.societyName.toUpperCase()
+    : `${ti.societyName.toUpperCase()} (${societyInitials(ti.societyName)})`;
+  page.text(heading, { x: textX, y, size: 12, face: 'bold' });
+  const idLines = [
+    ...(ti.address === null ? [] : wrapText(ti.address, right - textX - 8, 9.5)),
+    ti.pan === null ? null : `PAN: ${ti.pan}`,
+    // Said rather than left out: a missing GSTIN is never replaced by a made-up one.
+    `GSTIN: ${payload.society.gstin ?? 'not on record'}`,
+    `TAN: ${ti.tan ?? 'Application in process'}`,
+    ti.contactEmail === null ? null : `Email: ${ti.contactEmail}`,
+  ].filter((l): l is string => l !== null);
+  for (const line of idLines) {
+    y -= 12.5;
+    page.text(line, { x: textX, y, size: 9.5 });
+  }
+  page.cursor = headTop - headHeight - 12;
+
+  // Invoice number, date and due date.
+  const thirds = width / 3;
+  const rowTop = page.cursor;
+  page.frame(left, rowTop - 36, width, 36);
+  page.box(left + 0.5, rowTop - 17, width - 1, 16.5, 0.92);
+  page.line(left + thirds, rowTop, left + thirds, rowTop - 36, 0.55, 0.6);
+  page.line(left + 2 * thirds, rowTop, left + 2 * thirds, rowTop - 36, 0.55, 0.6);
+  const cell = (i: number, label: string, value: string): void => {
+    page.text(label, { x: left + i * thirds + 6, y: rowTop - 12, size: 8.5, face: 'bold' });
+    page.text(value, { x: left + i * thirds + 6, y: rowTop - 30, size: 9.5, face: 'bold' });
+  };
+  cell(0, 'Invoice No.', payload.documentNo);
+  cell(1, 'Invoice Date', dotted(ti.invoiceDate));
+  cell(2, 'Due Date', dotted(payload.dueOn));
+  page.cursor = rowTop - 36 - 12;
+
+  // Bill to, and the supply.
+  const boxTop = page.cursor;
+  const boxHeight = 86;
+  const mid = left + width / 2;
+  page.frame(left, boxTop - boxHeight, width, boxHeight);
+  page.line(mid, boxTop, mid, boxTop - boxHeight, 0.55, 0.6);
+  page.text('BILL TO', { x: left + 6, y: boxTop - 12, size: 8.5, face: 'bold' });
+  wrapText(payload.ownerName ?? 'Owner not on record', width / 2 - 14, 10)
+    .forEach((l, i) => page.text(l, { x: left + 6, y: boxTop - 28 - i * 12, size: 10, face: 'bold' }));
+  const billed: string[] = [];
+  if (payload.ownerGstin !== null && payload.ownerGstin !== undefined) billed.push(`GSTIN: ${payload.ownerGstin}`);
+  billed.push(`Unit No.: ${payload.flatNo}`);
+  billed.push(`Unit Area: ${ti.areaSqft === null ? '' : groupedWhole(ti.areaSqft)} sq. ft.`);
+  billed.forEach((l, i) => page.text(l, { x: left + 6, y: boxTop - 54 - i * 12, size: 9.5 }));
+  page.text('SUPPLY DETAILS', { x: mid + 6, y: boxTop - 12, size: 8.5, face: 'bold' });
+  [
+    'Supply Type: Service',
+    `Invoice Type: ${ti.invoiceType}`,
+    `Project: ${ti.project}`,
+    `Billing Period: ${dotted(ti.periodFrom)} to ${dotted(ti.periodTo)}`,
+    `Reference PI: ${payload.proformaNo} dated ${dotted(ti.referencePiDate)}`,
+  ].forEach((l, i) => page.text(l, { x: mid + 6, y: boxTop - 26 - i * 11.5, size: 9 }));
+  page.cursor = boxTop - boxHeight - 14;
+
+  // The service lines.
+  const cols = { sno: left + 8, hsn: left + 30, desc: left + 106, period: left + 236, basicR: left + 385, taxR: left + 447, totalR: right - 8 };
+  const tableTop = page.cursor;
+  page.box(left, tableTop - 28, width, 28, 0.88);
+  const head = (lines: string[], x: number, rightAligned = false): void => {
+    lines.forEach((text, i) => {
+      const y = tableTop - 12 - i * 9;
+      if (rightAligned) page.textRight(text, x, { y, size: 7.5, face: 'bold' });
+      else page.text(text, { x, y, size: 7.5, face: 'bold' });
+    });
+  };
+  head(['Sl. #'], cols.sno); head(['HSN/SAC'], cols.hsn); head(['Revenue Name / Description'], cols.desc);
+  head(['Billed Period'], cols.period); head(['Basic Amt', '(INR)'], cols.basicR, true);
+  head(['Tax Amt', '(INR)'], cols.taxR, true); head(['Total Amt', '(INR)'], cols.totalR, true);
+  let rowY = tableTop - 28;
+  const periodLines = [`${longDate(ti.periodFrom)} to`, longDate(ti.periodTo)];
+  const percent = String(Number(payload.ratePercent.toFixed(2)));
+  ti.items.forEach((item, index) => {
+    const desc = wrapText(item.label, 124, 8.5);
+    const rows = Math.max(desc.length, periodLines.length, 1);
+    const height = 12 + rows * 11;
+    page.text(String(index + 1), { x: cols.sno, y: rowY - 14, size: 8.5 });
+    page.text(`${ti.hsn} | ${item.tax > 0 || item.taxable ? `${percent}%` : '0%'}`, { x: cols.hsn, y: rowY - 14, size: 8.5 });
+    desc.forEach((d, i) => page.text(d, { x: cols.desc, y: rowY - 14 - i * 11, size: 8.5 }));
+    periodLines.forEach((d, i) => page.text(d, { x: cols.period, y: rowY - 14 - i * 11, size: 8.5 }));
+    page.textRight(money(item.basic), cols.basicR, { y: rowY - 14, size: 8.5, face: 'mono' });
+    page.textRight(money(item.tax), cols.taxR, { y: rowY - 14, size: 8.5, face: 'mono' });
+    page.textRight(money(item.basic + item.tax), cols.totalR, { y: rowY - 14, size: 8.5, face: 'mono' });
+    rowY -= height;
+    page.line(left, rowY, right, rowY, 0.8);
+  });
+  page.frame(left, rowY, width, tableTop - rowY);
+  page.cursor = rowY - 14;
+
+  // The figures, in the draft's three columns.
+  const sumTop = page.cursor;
+  const half = String(Number((payload.ratePercent / 2).toFixed(2)));
+  const sums: Array<[string, string, boolean]> = [];
+  if (payload.cgst > 0 || payload.sgst > 0) {
+    sums.push(['Taxable Value', money(payload.taxableValue), false]);
+    sums.push([`CGST @ ${half}%`, money(payload.cgst), false]);
+    sums.push([`SGST @ ${half}%`, money(payload.sgst), false]);
+  } else {
+    sums.push(['Value of Supply', money(payload.net), false]);
+    sums.push(['GST', 'Not applicable', false]);
+  }
+  sums.push(['Total Invoice Amount', money(payload.gross), true]);
+  let sy = sumTop;
+  for (const [label, value, bold] of sums) {
+    if (bold) page.box(left, sy - 20, 2 * thirds, 20, 0.88);
+    page.text(label, { x: left + 6, y: sy - 14, size: 9, face: bold ? 'bold' : 'regular' });
+    page.textRight(value, left + 2 * thirds - 8, { y: sy - 14, size: 9, face: bold ? 'bold' : 'mono' });
+    sy -= 20;
+    page.line(left, sy, right, sy, 0.8);
+  }
+  page.frame(left, sy, width, sumTop - sy);
+  page.line(left + thirds, sumTop, left + thirds, sy, 0.55, 0.6);
+  page.line(left + 2 * thirds, sumTop, left + 2 * thirds, sy, 0.55, 0.6);
+  page.cursor = sy - 20;
+
+  page.text('Amount in Words (Current Invoice):', { size: 9, face: 'bold' });
+  const label = 'Amount in Words (Current Invoice):';
+  const words = wrapText(rupeesInWords(payload.gross), width - textWidth(label, 9, 'bold') - 8, 9);
+  words.forEach((w, i) => page.text(w, { x: left + textWidth(label, 9, 'bold') + 6, y: page.cursor - i * 11, size: 9 }));
+  page.down(11 * words.length + 12);
+
+  page.text('NOTES', { size: 9.5, face: 'bold' });
+  page.down(16);
+  const notes = [
+    'All figures are in Indian Rupees.',
+    ...(ti.noGstReason === null ? [] : [ti.noGstReason]),
+    ...(payload.taxRoundedToRupee === true ? ['CGST and SGST are each rounded to the nearest rupee.'] : []),
+    ...(payload.payment === undefined ? [] : [
+      `Payment received: INR ${money(payload.payment.paidPaise)} on ${dotted(payload.payment.paidOn)}, receipt ${payload.payment.receiptNos}.`,
+    ]),
+    'This is a computer-generated tax invoice and does not require a physical signature.',
+  ];
+  for (const note of notes) {
+    const lines = wrapText(note, width - 14, 8.5);
+    lines.forEach((line, i) => {
+      if (i === 0) page.text('•', { size: 8.5 });
+      page.text(line, { x: left + 12, size: 8.5 });
+      page.down(12);
+    });
+  }
+  page.down(22);
+  page.textRight(`For, ${ti.societyName.toUpperCase()}`, right, { size: 9, face: 'bold' });
+  page.down(44);
+  page.textRight('Authorised Signatory', right, { size: 9 });
+
+  return buildPdf([page], {
+    title: `Tax invoice ${payload.documentNo}`,
+    author: ti.societyName,
+    subject: `Unit ${payload.flatNo}, ${dotted(ti.periodFrom)} to ${dotted(ti.periodTo)}`,
+  }, logo === null ? {} : { Logo: logo });
+}
+
 /** Breaks text into lines no wider than `width`, anywhere a line is full: for a UPI ID, which has no spaces. */
 function wrapAnywhere(text: string, width: number, size: number): string[] {
   const lines: string[] = [];
@@ -712,10 +930,11 @@ export async function invoicePayload(
     issued_on: string; due_on: string; gross: string; estimated_tax: string;
     flat_no: string; owner: string | null; owner_gstin: string | null; outstanding: string;
     cgst: string; sgst: string; rate_bps: string | null; taxable_value: string | null;
-    opening_as_at: string | null;
+    opening_as_at: string | null; converted_on: string | null; area: string | null; flat_id: string;
   }>(
     `SELECT d.proforma_no, d.tax_invoice_no, d.period, d.state, d.issued_on::text,
             d.due_on::text, d.gross::text, d.estimated_tax::text, f.flat_no,
+            d.converted_on::text AS converted_on, f.billing_area_sqft::text AS area, d.flat_id,
             (SELECT o.full_name FROM flat_ownership fo
                JOIN owners o ON o.id = fo.owner_id
               WHERE fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL
@@ -805,6 +1024,16 @@ export async function invoicePayload(
       })
     : undefined;
 
+  const ti = isTaxInvoice && row.opening_as_at === null
+    ? await taxInvoiceDetails(tx, {
+        societyId: input.societyId, row: {
+          flatNo: row.flat_no, period: row.period, issuedOn: row.issued_on, convertedOn: row.converted_on,
+          area: row.area, ownerGstin: row.owner_gstin, cgst, sgst,
+        },
+        lines, society,
+      })
+    : undefined;
+
   return {
     kind: isTaxInvoice ? 'tax-invoice' : 'proforma',
     society,
@@ -833,6 +1062,82 @@ export async function invoicePayload(
     outstanding: Number(row.outstanding),
     state: row.state,
     ...(pi === undefined ? {} : { pi }),
+    ...(ti === undefined ? {} : { ti }),
+  };
+}
+
+/** The per-line tax is the invoice's tax shared across its taxable lines in proportion to their amounts. */
+export function splitTax(amounts: ReadonlyArray<{ amount: number; taxable: boolean }>, tax: number): number[] {
+  const taxableTotal = amounts.reduce((sum, a) => sum + (a.taxable ? a.amount : 0), 0);
+  const shares = amounts.map(() => 0);
+  if (tax <= 0 || taxableTotal <= 0) return shares;
+  let given = 0;
+  let lastTaxable = -1;
+  amounts.forEach((a, i) => {
+    if (!a.taxable) return;
+    shares[i] = Math.floor((tax * a.amount) / taxableTotal);
+    given += shares[i];
+    lastTaxable = i;
+  });
+  if (lastTaxable >= 0) shares[lastTaxable] += tax - given;
+  return shares;
+}
+
+/** What the association's tax invoice format prints beyond the bill itself. */
+async function taxInvoiceDetails(
+  tx: Queryable,
+  input: {
+    societyId: string;
+    row: {
+      flatNo: string; period: string; issuedOn: string; convertedOn: string | null; area: string | null;
+      ownerGstin: string | null; cgst: number; sgst: number;
+    };
+    lines: ReadonlyArray<{ head: string; label: string; amount: number; taxable: boolean }>;
+    society: InvoicePayload['society'];
+  },
+): Promise<TaxInvoiceDetails> {
+  const found = await tx.query<{ name: string; tan: string | null; contact_email: string | null; address: string | null }>(
+    'SELECT name, tan, contact_email, address FROM societies WHERE id = $1',
+    [input.societyId],
+  );
+  const soc = found.rows[0];
+  if (soc === undefined) throw notFound('That society');
+  const bounds = periodBounds(input.row.period);
+  const tax = input.row.cgst + input.row.sgst;
+  const shares = splitTax(input.lines, tax);
+  // The society's name without its "Residents Association": the project the
+  // draft prints as "MANI VISTA".
+  const project = soc.name.replace(/\s*\(.*\)\s*$/, '').replace(/\s+Residents?\s+Association\s*$/i, '').trim().toUpperCase();
+  let noGstReason: string | null = null;
+  if (tax === 0) {
+    const gst = await gstTreatment(tx, input.societyId);
+    noGstReason = gst.chargeGst
+      ? `GST is not charged on this invoice: the monthly contribution is within the exemption limit of INR ${money(gst.memberThresholdPaise)} per member.`
+      : 'GST is not charged on this invoice.';
+  }
+  const ownerGstin = input.row.ownerGstin === null || input.row.ownerGstin.trim() === '' ? null : input.row.ownerGstin.trim();
+  return {
+    societyName: soc.name,
+    address: soc.address === null || soc.address.trim() === '' ? null : soc.address.trim(),
+    // The PAN is characters 3 to 12 of the GSTIN, so it is printed only from one.
+    pan: input.society.gstin === null ? null : input.society.gstin.slice(2, 12),
+    tan: soc.tan,
+    contactEmail: soc.contact_email,
+    invoiceType: ownerGstin === null ? 'B2C' : 'B2B',
+    project,
+    areaSqft: input.row.area === null ? null : Number(input.row.area),
+    invoiceDate: input.row.convertedOn ?? input.row.issuedOn,
+    periodFrom: bounds.startsOn,
+    periodTo: bounds.endsOn,
+    referencePiDate: input.row.issuedOn,
+    hsn: '998599',
+    items: input.lines.map((line, i) => ({
+      label: `${line.head === 'maintenance' ? 'CAM CHARGES' : line.label.toUpperCase()} \u2013 ${project} (Unit ${input.row.flatNo})`,
+      basic: line.amount,
+      tax: shares[i] ?? 0,
+      taxable: line.taxable,
+    })),
+    noGstReason,
   };
 }
 

@@ -59,6 +59,7 @@ export const POLICY_PAGES: readonly PolicyPage[] = [
       { heading: '9. Acceptable use', text: "Do not attempt to access other residents' data, disrupt the service or use it for anything unlawful." },
       { heading: '10. Availability and liability', text: 'We try to keep the portal available but do not guarantee uninterrupted service. To the extent the law allows, MVRA is not liable for delays or failures caused by banks, the payment gateway, your internet or device, or events outside our control.' },
       { heading: '11. Changes, law and disputes', text: 'We may update these Terms; the date above shows the latest version. Indian law applies. Disputes are subject to the courts at Kolkata, after first being raised with the Association.' },
+      { heading: 'Contact', text: `${ASSOCIATION}, ${ADDRESS} \u00b7 ${EMAIL} \u00b7 ${PHONE_TEXT}` },
     ],
   },
   {
@@ -77,6 +78,7 @@ export const POLICY_PAGES: readonly PolicyPage[] = [
       { heading: 'Approval', text: 'A refund needs two Committee members, one to request and another to approve, and is recorded on the books with an audit trail.' },
       { heading: 'Timeline and mode', text: 'Approved refunds are returned to the original payment source within 7 to 10 working days of approval. Failed transactions debited by the bank are usually reversed automatically by the bank within 5 to 7 working days. Your bank may take extra time to show the credit.' },
       { heading: 'Gateway charges', text: 'Charges levied by the gateway or bank on a successful payment are non-refundable, except where the refund is due to our error.' },
+      { heading: 'Contact', text: `${ASSOCIATION}, ${ADDRESS} \u00b7 ${EMAIL} \u00b7 ${PHONE_TEXT}` },
     ],
   },
   {
@@ -91,7 +93,7 @@ export const POLICY_PAGES: readonly PolicyPage[] = [
       { heading: 'Security', text: 'Access is role-based, sensitive actions need a second approver, and changes are logged. Please protect your sign-in details.' },
       { heading: 'Your rights', text: 'You can ask to see, correct or update your details, withdraw consent for non-essential communication, or raise a complaint. Some records must be kept by law.' },
       { heading: 'Cookies and e-mail', text: 'The portal uses only the cookies needed to keep you signed in. We send bills, receipts and notices to your registered address(es).' },
-      { heading: 'Grievance contact', text: `The Secretary, ${ASSOCIATION}, ${EMAIL}. We aim to reply within 7 working days.` },
+      { heading: 'Grievance contact', text: `The Secretary, ${ASSOCIATION}, ${ADDRESS} \u00b7 ${EMAIL} \u00b7 ${PHONE_TEXT}. We aim to reply within 7 working days.` },
     ],
   },
   {

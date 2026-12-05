@@ -69,6 +69,24 @@ export function txnDate(now: Date = new Date()): string {
 
 export const rupeesText = (paise: number): string => (paise / 100).toFixed(2);
 
+/**
+ * The customer e-mail as the bank will take it. The spec allows special
+ * characters only "on confirmation", so a "+tag" (name+tag@gmail.com, which
+ * delivers to name@gmail.com anyway) is dropped, and an address still holding
+ * anything but letters, digits, dot, hyphen and underscore gives way to the
+ * fallback (the association's own address).
+ */
+export function bankSafeEmail(email: string, fallback: string | null): string | null {
+  const trimmed = email.trim().toLowerCase();
+  const at = trimmed.lastIndexOf('@');
+  if (at > 0) {
+    const local = trimmed.slice(0, at).replace(/\+.*$/, '');
+    const candidate = `${local}@${trimmed.slice(at + 1)}`;
+    if (/^[a-z0-9._-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(candidate) && candidate.length <= 48) return candidate;
+  }
+  return fallback;
+}
+
 export interface InitiateResult {
   readonly ok: boolean;
   readonly redirectUrl: string | null;

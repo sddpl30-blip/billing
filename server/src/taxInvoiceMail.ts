@@ -12,10 +12,11 @@
 import { audit } from './audit';
 import { ownerMailSql, recipientsOf } from './contactEmails';
 import { generateDocument } from './documents';
+import { taxIdentityConfirmed } from './settings';
 import type { PgPool } from './pg';
 import type { EmailProvider } from './providers/email';
 
-export type MailOutcome = 'sent' | 'failed' | 'blocked' | 'in-app';
+export type MailOutcome = 'sent' | 'failed' | 'blocked' | 'in-app' | 'held';
 
 export interface MailResult { readonly outcome: MailOutcome; readonly note: string }
 
@@ -23,6 +24,14 @@ export async function emailTaxInvoice(
   pool: PgPool, email: EmailProvider,
   input: { societyId: string; documentId: string; userId: string | null; userLabel: string; requestId: string; today: string },
 ): Promise<MailResult> {
+  // Held until the society's tax identity is confirmed: nothing is sent and
+  // nothing is recorded as an attempt, so the invoice stays "not sent yet".
+  if (!(await taxIdentityConfirmed(pool, input.societyId))) {
+    return {
+      outcome: 'held',
+      note: 'Not sent: tax invoice e-mails are held until the society\'s GSTIN, registration number and PAN are confirmed (Settings & GST: "Tax identity confirmed", approved by a second person).',
+    };
+  }
   // Read and render in one transaction; the send and its record are separate,
   // so a failed send can never undo an issued invoice.
   const prepared = await pool.transaction(async (tx) => {
@@ -42,10 +51,10 @@ export async function emailTaxInvoice(
     const generated = await generateDocument(tx, {
       societyId: input.societyId, kind: 'tax-invoice', documentId: input.documentId, asAt: input.today, reprint: true,
     });
-    return { doc, pdf: generated.pdf };
+    return { doc, pdf: generated.pdf, againstPayment: (generated.payload as { payment?: unknown }).payment !== undefined };
   });
   if (prepared === null) return { outcome: 'failed', note: 'That document is not an issued tax invoice.' };
-  const { doc, pdf } = prepared;
+  const { doc, pdf, againstPayment } = prepared;
   const no = doc.tax_invoice_no as string;
 
   let outcome: MailOutcome;
@@ -78,7 +87,7 @@ export async function emailTaxInvoice(
           subject: `Tax invoice ${no} — unit ${doc.flat_no}, ${doc.period}`,
           text:
             `Dear member,\n\nPlease find attached tax invoice ${no} for unit ${doc.flat_no}, ` +
-            `maintenance for ${doc.period}, issued against your payment.\n` +
+            `maintenance for ${doc.period}${againstPayment ? ', issued against your payment' : ''}.\n` +
             `Invoice value: INR ${(Number(doc.gross) / 100).toFixed(2)}.\n\n` +
             'Kindly quote the invoice number in any correspondence.',
           attachments: [{ filename: `${no.replace(/[^A-Za-z0-9.-]/g, '-')}.pdf`, contentType: 'application/pdf', body: pdf }],

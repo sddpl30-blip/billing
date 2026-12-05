@@ -16,7 +16,7 @@
 import { randomBytes } from 'node:crypto';
 import type { PgPool, Queryable } from './pg';
 import { badRequest, conflict, notFound } from './http';
-import { gatewayConfig, hashMatches, initiateSale, outcomeOf, statusCheck, type GatewayConfig, type GatewayOutcome } from './iciciPg';
+import { bankSafeEmail, gatewayConfig, hashMatches, initiateSale, outcomeOf, statusCheck, type GatewayConfig, type GatewayOutcome } from './iciciPg';
 import { payState } from './residentPay';
 import { migrationApplied } from './billing';
 
@@ -76,10 +76,12 @@ export async function createOrder(
     [input.societyId, input.flatId, merchantTxnNo, state.duePaise, config.mode, input.userId],
   )).rows[0].id;
 
+  const email = bankSafeEmail(input.email, state.help.email === null ? null : bankSafeEmail(state.help.email, null));
+  if (email === null) throw conflict('No e-mail address the bank will accept. Add a plain e-mail address to the account or the Society profile.');
   const result = await initiateSale(config, {
     merchantTxnNo, amountPaise: state.duePaise,
     returnUrl: `${input.origin.replace(/\/$/, '')}/api/pay/online/return`,
-    email: input.email, name: state.ownerName, note: `Flat ${state.flatNo}`,
+    email, name: state.ownerName, note: `Flat ${state.flatNo}`,
   });
   await event(pool, orderId, 'initiate', result.ok, { request: result.request, response: result.response });
   if (!result.ok || result.redirectUrl === null) {

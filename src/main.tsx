@@ -22,9 +22,22 @@ createRoot(document.getElementById('root')!).render(
 // worker would cache files the dev server is still changing. It never caches
 // /api, so an installed app always shows the server's current books.
 // The cast is the same as session.ts's: import.meta.env exists under Vite only.
-const viteEnv = (import.meta as unknown as { env?: { PROD?: boolean; BASE_URL?: string } }).env;
+const viteEnv = (import.meta as unknown as { env?: { PROD?: boolean; BASE_URL?: string; VITE_BUILD_ID?: string } }).env;
 if (viteEnv?.PROD === true && 'serviceWorker' in navigator) {
+  // A new build registers a new worker (its URL carries the build), which
+  // empties the old cache and takes over; the page then reloads once, so
+  // nobody keeps running yesterday's screens.
+  const hadController = navigator.serviceWorker.controller !== null;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded) return;
+    reloaded = true;
+    window.location.reload();
+  });
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register(`${viteEnv.BASE_URL ?? '/'}sw.js`).catch(() => { /* the site works without it */ });
+    const build = encodeURIComponent(viteEnv.VITE_BUILD_ID ?? 'v1');
+    navigator.serviceWorker.register(`${viteEnv.BASE_URL ?? '/'}sw.js?v=${build}`)
+      .then(registration => registration.update())
+      .catch(() => { /* the site works without it */ });
   });
 }

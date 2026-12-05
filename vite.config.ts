@@ -15,10 +15,15 @@ const CHART_PACKAGES = new RegExp(
 );
 
 export default defineConfig(() => {
+  // A name for this build, so the service worker's cache is a new one each
+  // release and the old copy is thrown away (see public/sw.js). Vite hands
+  // VITE_ variables from the environment to import.meta.env.
+  process.env.VITE_BUILD_ID ??= (process.env.VERCEL_GIT_COMMIT_SHA ?? '').slice(0, 12) || Date.now().toString(36);
   return {
     // The multi-app site serves this under /society/; standalone it serves at /.
     base: process.env.PUBLIC_BASE_PATH || '/',
     plugins: [react(), tailwindcss()],
+
     build: {
       rollupOptions: {
         output: {

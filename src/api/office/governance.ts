@@ -632,7 +632,7 @@ export interface TaxInvoiceRequest {
 
 export interface TaxInvoiceQueue {
   readonly available: boolean;
-  readonly mode: 'immediate' | 'approval';
+  readonly mode: 'immediate' | 'approval' | 'on-release';
   readonly pending: TaxInvoiceRequest[];
   readonly recent: TaxInvoiceRequest[];
 }
@@ -653,6 +653,53 @@ export function approveTaxInvoices(client: ApiClient, ids: string[]): Promise<Ta
 
 export function resendTaxInvoice(client: ApiClient, documentId: string): Promise<{ email: string; note: string }> {
   return client.post(`/api/billing/documents/${encodeURIComponent(documentId)}/resend-tax-invoice`, {});
+}
+
+// --- a month's tax invoices ------------------------------------------------------
+
+export interface PeriodTaxInvoiceRow {
+  readonly documentId: string;
+  readonly flatNo: string;
+  readonly owner: string | null;
+  readonly state: string;
+  readonly proformaNo: string;
+  readonly taxInvoiceNo: string | null;
+  readonly grossPaise: number;
+  readonly invoiceType: 'B2B' | 'B2C';
+  readonly gstin: string | null;
+  readonly emails: string[];
+  readonly paid: boolean;
+  readonly emailed: boolean;
+  readonly lastEmail: string | null;
+}
+
+export interface PeriodTaxInvoices {
+  readonly period: string;
+  readonly mode: 'immediate' | 'approval' | 'on-release';
+  readonly gst: { readonly chargeGst: boolean; readonly approved: boolean };
+  readonly counts: {
+    readonly total: number; readonly waiting: number; readonly notReleased: number; readonly issued: number;
+    readonly emailed: number; readonly b2b: number; readonly noEmail: number;
+  };
+  readonly emailsHeld: boolean;
+  readonly rows: PeriodTaxInvoiceRow[];
+}
+
+export function listPeriodTaxInvoices(client: ApiClient, period: string): Promise<PeriodTaxInvoices> {
+  return client.get(`/api/billing/periods/${encodeURIComponent(period)}/tax-invoices`);
+}
+
+export function generatePeriodTaxInvoices(client: ApiClient, period: string): Promise<{
+  issued: number; failed: number; alreadyIssued: number;
+  results: ReadonlyArray<{ flatNo: string; ok: boolean; taxInvoiceNo?: string; error?: string }>;
+}> {
+  return client.post(`/api/billing/periods/${encodeURIComponent(period)}/generate-tax-invoices`, {});
+}
+
+export function sendPeriodTaxInvoices(client: ApiClient, period: string): Promise<{
+  attempted: number; remaining: number; results: ReadonlyArray<{ documentId: string; outcome: string; note: string }>;
+}> {
+  return client.post(`/api/billing/periods/${encodeURIComponent(period)}/send-tax-invoices`, { limit: 40 });
 }
 
 // --- the demo resident for the payment gateway review --------------------------

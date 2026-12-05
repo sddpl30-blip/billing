@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { formatRupees } from '../../../accounting/money';
 import {
-  approveTaxInvoices, listTaxInvoiceQueue, resendTaxInvoice, type TaxInvoiceRequest,
+  approveTaxInvoices, generatePeriodTaxInvoices, listPeriodTaxInvoices, listTaxInvoiceQueue, resendTaxInvoice,
+  sendPeriodTaxInvoices, type TaxInvoiceRequest,
 } from '../../../api/office/governance';
 import type { OfficeContext } from '../types';
-import { Badge, Button, Card, LoadState, useLoad, useWrite } from './ui';
+import { Badge, Button, Card, LoadState, inputClass, labelClass, todayInIndia, useLoad, useWrite } from './ui';
 
 const EMAIL_TAG: Record<string, { label: string; tone: 'ok' | 'warn' | 'muted'; red?: boolean }> = {
   sent: { label: 'E-mailed', tone: 'ok' },
@@ -13,6 +14,167 @@ const EMAIL_TAG: Record<string, { label: string; tone: 'ok' | 'warn' | 'muted'; 
   'in-app': { label: 'In-app only', tone: 'muted' },
   none: { label: 'Not sent yet', tone: 'muted' },
 };
+
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const currentPeriod = (): string => {
+  const today = todayInIndia();
+  return `${MONTHS[Number(today.slice(5, 7)) - 1]} ${today.slice(0, 4)}`;
+};
+
+/**
+ * One month's tax invoices for every flat: how many are waiting, issued and
+ * e-mailed; a button that issues all that are waiting, and one that e-mails
+ * the ones nobody has been sent yet. Issuing and sending are two steps, so the
+ * invoices can be looked at before any owner receives one.
+ */
+function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
+  const [period, setPeriod] = useState(currentPeriod());
+  const [asked, setAsked] = useState(period);
+  const [reviewing, setReviewing] = useState(false);
+  const month = useLoad(() => listPeriodTaxInvoices(ctx.client, asked), [ctx, asked]);
+  const { busy, run } = useWrite(ctx, month.refresh);
+  const mayIssue = ctx.can('billing.convert');
+  const maySend = ctx.can('billing.release') || mayIssue;
+  const data = month.data ?? undefined;
+  const money = (paise: number): string => formatRupees(paise, { paise: true });
+  const toSend = data === undefined ? [] : data.rows.filter(r => r.state === 'tax-invoice' && !r.emailed && r.emails.length > 0 && r.lastEmail !== 'in-app');
+  const noEmail = data === undefined ? [] : data.rows.filter(r => r.emails.length === 0);
+
+  const download = async (documentId: string): Promise<void> => {
+    try {
+      const blob = await ctx.client.pdf(`/api/billing/documents/${encodeURIComponent(documentId)}/pdf`);
+      window.open(URL.createObjectURL(blob), '_blank', 'noopener');
+    } catch (err) {
+      ctx.toast(err instanceof Error ? err.message : 'The PDF could not be opened.', 'error');
+    }
+  };
+
+  /** Sends in batches until none are left, after the explicit approval. */
+  const approveAndSend = (): void => {
+    if (data === undefined) return;
+    void run('send', async () => {
+      let attempted = 0;
+      for (let round = 0; round < 20; round += 1) {
+        const r = await sendPeriodTaxInvoices(ctx.client, data.period);
+        attempted += r.attempted;
+        if (r.remaining === 0 || r.attempted === 0) break;
+      }
+      setReviewing(false);
+      return { attempted };
+    }, x => `${(x as { attempted: number }).attempted} tax invoice e-mail${(x as { attempted: number }).attempted === 1 ? '' : 's'} attempted. Check each row for sent, failed or blocked.`);
+  };
+
+  return (
+    <Card title="A month's tax invoices">
+      <p className="text-xs text-[var(--mv-muted)] leading-relaxed">
+        Three steps: look at the list, generate the tax invoices for every released bill, then review who gets them and
+        approve the e-mails. Nothing is e-mailed before that approval. An issued tax invoice is never edited: a mistake is
+        corrected with a credit or debit note. Bills already invoiced (for example on payment) are never issued twice.
+      </p>
+      <form className="flex flex-wrap items-end gap-2" onSubmit={e => { e.preventDefault(); setAsked(period.trim()); setReviewing(false); }}>
+        <div>
+          <label htmlFor="gov-period-ti" className={labelClass}>Month</label>
+          <input id="gov-period-ti" className={inputClass} value={period} onChange={e => setPeriod(e.target.value)} placeholder="Oct 2026" />
+        </div>
+        <Button type="submit">Show</Button>
+      </form>
+      <LoadState loaded={month} empty="" isEmpty={false} />
+      {data !== undefined && (
+        <>
+          <p className="text-sm">
+            <strong>{data.period}</strong>: {data.counts.total} bills · {data.counts.issued} tax invoices already issued ·{' '}
+            {data.counts.waiting} released and waiting for one · {data.counts.emailed} e-mailed ·{' '}
+            {data.counts.b2b} B2B (owner GSTIN) · {data.counts.noEmail} without an e-mail address
+            {data.counts.notReleased > 0 ? ` · ${data.counts.notReleased} not released yet` : ''}
+          </p>
+          {data.emailsHeld && (
+            <p role="alert" className="text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded-xl p-2">
+              Tax invoice e-mails are held: the society's GSTIN, registration number and PAN have not been confirmed. Check
+              them in Society profile, then tick "Tax identity confirmed" in Settings &amp; GST and have a second person approve it.
+              You can still generate and look at the invoices.
+            </p>
+          )}
+          {data.gst.chargeGst && !data.gst.approved && (
+            <p role="alert" className="text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded-xl p-2">
+              The GST treatment has not been signed off, so no tax invoice can be issued yet. Approve it in Settings &amp; GST.
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            {mayIssue && (
+              <Button tone="primary" disabled={busy !== null || data.counts.waiting === 0}
+                onClick={() => {
+                  if (!window.confirm(`Issue ${data.counts.waiting} tax invoice${data.counts.waiting === 1 ? '' : 's'} for ${data.period}? They are numbered and posted to the books, cannot be edited afterwards, and are NOT e-mailed by this step.`)) return;
+                  void run('generate', () => generatePeriodTaxInvoices(ctx.client, data.period), x => {
+                    const r = x as { issued: number; failed: number; alreadyIssued: number; results: Array<{ ok: boolean; error?: string }> };
+                    return `${r.issued} tax invoice${r.issued === 1 ? '' : 's'} issued (${r.alreadyIssued} were already issued)` +
+                      (r.failed > 0 ? `; ${r.failed} not issued: ${r.results.find(y => !y.ok)?.error ?? 'refused'}` : '.');
+                  });
+                }}>
+                {busy === 'generate' ? 'Issuing…' : `Generate tax invoices (${data.counts.waiting})`}
+              </Button>
+            )}
+            {maySend && (
+              <Button disabled={busy !== null || toSend.length === 0 || data.emailsHeld} onClick={() => setReviewing(r => !r)}>
+                {reviewing ? 'Close the review' : `Review e-mails to send (${toSend.length})`}
+              </Button>
+            )}
+          </div>
+
+          {reviewing && (
+            <div className="rounded-xl border-2 border-[var(--mv-accent)] p-3 space-y-2">
+              <p className="text-sm font-bold">These {toSend.length} tax invoices will be e-mailed, each to every address the owner has:</p>
+              <ul className="text-xs divide-y divide-[var(--mv-border)] max-h-72 overflow-y-auto">
+                {toSend.map(r => (
+                  <li key={r.documentId} className="py-1.5 flex flex-wrap gap-x-3">
+                    <strong>{r.flatNo}</strong><span className="font-mono">{r.taxInvoiceNo}</span>
+                    <span>{money(r.grossPaise)}</span><span>{r.invoiceType}</span>
+                    <span className="break-all text-[var(--mv-muted)]">{r.emails.join(', ')}</span>
+                  </li>
+                ))}
+              </ul>
+              <Button tone="primary" disabled={busy !== null} onClick={approveAndSend}>
+                {busy === 'send' ? 'Sending…' : `Approve and send ${toSend.length} e-mail${toSend.length === 1 ? '' : 's'}`}
+              </Button>
+            </div>
+          )}
+
+          {noEmail.length > 0 && (
+            <div className="rounded-xl border border-red-300 bg-red-50 p-3 text-xs text-red-900">
+              <p className="font-bold">No e-mail address ({noEmail.length}): print or hand these over, or add an address in Flats &amp; owners.</p>
+              <p className="mt-1">{noEmail.map(r => `${r.flatNo}${r.owner === null ? '' : ` (${r.owner})`}`).join(' · ')}</p>
+            </div>
+          )}
+
+          {data.rows.length > 0 && (
+            <ul className="divide-y divide-[var(--mv-border)]">
+              {data.rows.map(r => (
+                <li key={r.documentId} className="py-2 flex flex-col sm:flex-row sm:items-center gap-2 text-sm">
+                  <div className="flex-1 min-w-0 break-words">
+                    <strong>{r.flatNo}</strong> · {r.owner ?? 'owner not on record'} ·{' '}
+                    <span className="font-mono">{r.taxInvoiceNo ?? r.proformaNo}</span> · {money(r.grossPaise)}
+                    {r.state === 'tax-invoice' ? (r.paid ? ' · paid' : ' · unpaid') : ''} · {r.invoiceType}{r.gstin === null ? '' : ` (${r.gstin})`}
+                    <span className={`block text-[11px] break-all ${r.emails.length === 0 ? 'text-red-700' : 'text-[var(--mv-muted)]'}`}>
+                      {r.emails.length === 0 ? 'No e-mail address' : r.emails.join(', ')}
+                    </span>
+                  </div>
+                  <Badge tone={r.state === 'tax-invoice' ? 'ok' : 'muted'}>
+                    {r.state === 'tax-invoice'
+                      ? (r.emailed ? 'Issued, e-mailed' : r.lastEmail === 'failed' || r.lastEmail === 'blocked' ? `Issued, e-mail ${r.lastEmail}` : 'Issued')
+                      : r.state === 'released' ? 'Waiting' : 'Not released'}
+                  </Badge>
+                  {r.state === 'tax-invoice' && (
+                    <Button onClick={() => void download(r.documentId)} aria-label={`Download PDF of ${r.taxInvoiceNo ?? 'tax invoice'}`}>PDF</Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </Card>
+  );
+}
 
 /**
  * Tax invoices waiting for the treasurer. In "approval" mode (Settings) a
@@ -99,6 +261,8 @@ export function TaxInvoicesSection({ ctx }: { ctx: OfficeContext }) {
   };
 
   return (
+    <>
+    <PeriodTaxInvoices ctx={ctx} />
     <Card
       title="Tax invoices"
       actions={mayApprove && pending.length > 0 ? (
@@ -140,5 +304,6 @@ export function TaxInvoicesSection({ ctx }: { ctx: OfficeContext }) {
         </>
       )}
     </Card>
+    </>
   );
 }

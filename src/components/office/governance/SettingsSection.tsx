@@ -24,7 +24,7 @@ const KNOWN: Record<string, { label: string; treatment: boolean; help: string }>
     label: 'Sinking fund through income', treatment: true,
     help: 'When on, fund contributions are credited to income and appropriated later instead of to the fund directly. While on and unapproved, nothing that credits a fund can be posted.',
   },
-  'billing.invoicePrefix': { label: 'Invoice prefix', treatment: false, help: '2–12 capital letters, digits or hyphens. Anything else falls back to INV.' },
+  'billing.invoicePrefix': { label: 'Invoice prefix', treatment: false, help: 'Capital letters, digits, hyphens and slashes. With a slash, one gapless series runs for the financial year: "MVRA/TI" numbers the invoices MVRA/TI/2026-27/001, 002 and so on. Without a slash the earlier PREFIX/2026/00001 style is kept. Anything else falls back to INV.' },
   'billing.dueDays': { label: 'Days to pay', treatment: false, help: 'Whole days from the invoice date, 0–90, as the committee fixed them. A live society cannot bill until this is entered and approved.' },
   'billing.sinkingFundPercent': { label: 'Sinking fund share (%)', treatment: false, help: 'Percentage of maintenance, 0–100, as the AGM fixed it. A live society cannot bill until this is entered and approved.' },
   'billing.arrearsLabelDate': {
@@ -32,8 +32,12 @@ const KNOWN: Record<string, { label: string; treatment: boolean; help: string }>
     help: 'The date opening dues read "Arrears upto …" on every screen, report, PDF and e-mail. A label only: the opening balances, their postings, amounts and due dates do not change. Takes effect as soon as it is saved; bills already sent keep the label they went with.',
   },
   'billing.conversionMode': {
-    label: 'Tax invoice on payment', treatment: false,
-    help: '"immediate": a payment turns the proforma into a tax invoice at once (as before). "approval": the payment waits as a request in the treasurer\'s Tax invoices queue; the tax invoice is numbered, posted and e-mailed only when the treasurer approves. Takes effect when saved. GST is worked out on the whole invoice at conversion in both modes.',
+    label: 'When tax invoices are issued', treatment: false,
+    help: '"immediate": a payment turns the proforma into a tax invoice at once (as before). "approval": the payment waits as a request in the treasurer\'s Tax invoices queue; the tax invoice is numbered, posted and e-mailed only when the treasurer approves. "on release": the month\'s tax invoices are issued for every flat when the bills are released (or with the Generate button in Tax invoices), and are e-mailed only when you press Send. Takes effect when saved. GST is worked out on the whole invoice at conversion in every mode.',
+  },
+  'billing.taxIdentityConfirmed': {
+    label: 'Tax identity confirmed', treatment: true,
+    help: 'Tick only after checking the GSTIN, registration number and PAN in Society profile against the real certificates. Until it is ticked and approved by a second person, no tax invoice is e-mailed to anyone.',
   },
   'billing.reminderDaysBefore': {
     label: 'Reminder before due date (days)', treatment: false,
@@ -77,10 +81,14 @@ const PAYMENT_TERMS = ['billing.dueDays', 'billing.sinkingFundPercent'];
 const ARREARS_LABEL = 'billing.arrearsLabelDate';
 const CONVERSION_MODE = 'billing.conversionMode';
 const REMINDER_DAYS = 'billing.reminderDaysBefore';
+const TAX_IDENTITY = 'billing.taxIdentityConfirmed';
 /** Working settings: they take effect when saved and carry no sign-off. */
 const NO_SIGN_OFF = [ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS];
 
 function describe(key: string, value: unknown): string {
+  if (key === TAX_IDENTITY) {
+    return value === true ? 'Confirmed: tax invoices may be e-mailed once approved' : 'Not confirmed: every tax invoice e-mail is held';
+  }
   if (key === REMINDER_DAYS) {
     return typeof value === 'number' ? `${value} day${value === 1 ? '' : 's'} before the due date` : 'Off: no reminder e-mails';
   }
@@ -99,7 +107,11 @@ function describe(key: string, value: unknown): string {
       : 'No GST charged';
   }
   if (key === ARREARS_LABEL) return typeof value === 'string' ? arrearsLabel(value) : 'Not set';
-  if (key === CONVERSION_MODE) return value === 'approval' ? 'approval: the treasurer approves each tax invoice' : 'immediate: a payment issues the tax invoice at once';
+  if (key === CONVERSION_MODE) {
+    return value === 'approval' ? 'approval: the treasurer approves each tax invoice'
+      : value === 'on-release' ? 'on release: the month\'s tax invoices are issued for every flat with the bills'
+      : 'immediate: a payment issues the tax invoice at once';
+  }
   if (key === FUNDS_THROUGH_INCOME) {
     return value === true ? 'On — contributions credited to income' : 'Off — contributions credited to the fund';
   }
@@ -124,7 +136,7 @@ export function SettingsSection({ ctx }: { ctx: OfficeContext }) {
   // The two treatments are always listed: absent is a real state with a
   // meaning (no GST; fund credited directly) that someone may need to change.
   const rows: Array<Setting | { key: string; missing: true }> = [
-    ...[GST, FUNDS_THROUGH_INCOME, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS]
+    ...[GST, FUNDS_THROUGH_INCOME, TAX_IDENTITY, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS]
       .filter(k => !stored.some(s => s.key === k))
       .map(k => ({ key: k, missing: true as const })),
     ...stored,
@@ -261,7 +273,7 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
   const [roundToRupee, setRoundToRupee] = useState(gst.roundToRupee === true);
   const [flag, setFlag] = useState(current === true);
   const [text, setText] = useState(
-    settingKey === GST || settingKey === FUNDS_THROUGH_INCOME ? ''
+    settingKey === GST || settingKey === FUNDS_THROUGH_INCOME || settingKey === TAX_IDENTITY ? ''
       : current === undefined ? '' : typeof current === 'string' ? current : JSON.stringify(current),
   );
   const [note, setNote] = useState('');
@@ -291,10 +303,10 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
       }
       return value;
     }
-    if (settingKey === FUNDS_THROUGH_INCOME) return flag;
+    if (settingKey === FUNDS_THROUGH_INCOME || settingKey === TAX_IDENTITY) return flag;
     if (settingKey === 'billing.invoicePrefix') return text.trim();
     if (settingKey === CONVERSION_MODE) {
-      if (text !== 'immediate' && text !== 'approval') throw new Error('Choose immediate or approval.');
+      if (text !== 'immediate' && text !== 'approval' && text !== 'on-release') throw new Error('Choose immediate, approval or on release.');
       return text;
     }
     if (settingKey === ARREARS_LABEL) {
@@ -386,7 +398,15 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
           <label htmlFor="gov-fund-income" className="text-sm text-[var(--mv-ink)]">Credit fund contributions to income, appropriated later</label>
         </div>
       )}
-      {settingKey !== GST && settingKey !== FUNDS_THROUGH_INCOME && (
+      {settingKey === TAX_IDENTITY && (
+        <div className="flex items-start gap-2">
+          <input id="gov-tax-identity" type="checkbox" data-autofocus checked={flag} onChange={e => setFlag(e.target.checked)} className="mt-0.5 w-4 h-4 accent-[var(--mv-accent)]" />
+          <label htmlFor="gov-tax-identity" className="text-sm text-[var(--mv-ink)]">
+            I have checked the GSTIN, registration number and PAN in Society profile against the certificates
+          </label>
+        </div>
+      )}
+      {settingKey !== GST && settingKey !== FUNDS_THROUGH_INCOME && settingKey !== TAX_IDENTITY && (
         <div>
           <label htmlFor="gov-setting-value" className={labelClass}>{KNOWN[settingKey] === undefined ? 'Value (JSON)' : 'Value'}</label>
           {settingKey === CONVERSION_MODE
@@ -394,6 +414,7 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
               <select id="gov-setting-value" data-autofocus className={inputClass} value={text} onChange={e => setText(e.target.value)}>
                 <option value="immediate">immediate (as before)</option>
                 <option value="approval">approval (treasurer approves, then e-mailed)</option>
+                <option value="on-release">on release (all flats' tax invoices when the month's bills are released)</option>
               </select>
             )
             : <input id="gov-setting-value" data-autofocus className={inputClass} type={settingKey === ARREARS_LABEL ? 'date' : 'text'} value={text} onChange={e => setText(e.target.value)} />}

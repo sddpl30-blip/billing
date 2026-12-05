@@ -23,7 +23,8 @@ import { convertToTaxInvoice } from './posting';
 import { alignDueDatesOnRelease, runBilling } from './billing';
 import { settleAdvanceFor } from './advances';
 import { generateDocument } from './documents';
-import { gstTreatment, invoicePrefix } from './settings';
+import { conversionMode, gstTreatment, invoicePrefix } from './settings';
+import { issueForPeriod } from './taxInvoiceIssue';
 import { ownerMailSql } from './contactEmails';
 import { audit } from './audit';
 
@@ -426,7 +427,18 @@ const scheduledRelease: Handler = async (job, ctx) => {
 
   // The emails, now rather than at the next dispatch run.
   const dispatched = await notificationDispatch(job, ctx);
-  return { summary: { period, ...released, dispatch: dispatched.summary } };
+
+  // In "on release" mode the month's tax invoices are issued for everyone the
+  // run just released. Issued, never e-mailed: sending is the office's step.
+  let taxInvoices: { issued: number; failed: number } | undefined;
+  if ((await conversionMode(ctx.pool, societyId)) === 'on-release' && released.released > 0) {
+    const done = await issueForPeriod(ctx.pool, {
+      societyId, period, on: ctx.now(), postedBy: requestedBy, postedByLabel: `scheduler (${job.runKey})`,
+      requestId: job.runKey,
+    });
+    taxInvoices = { issued: done.issued, failed: done.failed };
+  }
+  return { summary: { period, ...released, dispatch: dispatched.summary, ...(taxInvoices === undefined ? {} : { taxInvoices }) } };
 };
 
 export const HANDLERS: Record<JobKind, Handler> = {
