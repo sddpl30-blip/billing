@@ -5445,9 +5445,13 @@ await check('the bill e-mail link and button open the bill; a reminder goes once
   const pool = new PgPool(connectionFromEnv(process.env));
   try {
     const today = isoDateInIndia();
+    // A released bill whose owner has an e-mail address: a bill with no address is skipped, by design.
     const doc = psql(`SELECT d.id FROM billing_documents d JOIN flats f ON f.id = d.flat_id
+      JOIN flat_ownership fo ON fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL
+      JOIN owners o ON o.id = fo.owner_id
       WHERE d.society_id = '${fixture.societyId}' AND d.state = 'released' AND d.opening_batch_id IS NULL
-      ORDER BY d.issued_on LIMIT 1;`).out;
+        AND d.tax_invoice_no IS NULL AND coalesce(btrim(o.email), '') <> ''
+      ORDER BY d.issued_on, d.id LIMIT 1;`).out;
     truthy(doc !== '', 'a released bill to remind about');
     const moved = psql(`UPDATE billing_documents SET issued_on = '${today}'::date, due_on = '${today}'::date + 3 WHERE id = '${doc}';`);
     equal(moved.ok, true, `its due date set three days out ${moved.out}`);
