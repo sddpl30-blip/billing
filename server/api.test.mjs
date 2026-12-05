@@ -5559,6 +5559,13 @@ await check('the demo flat pays through the bank in UAT: signed request, status 
     await returnWith(signed({ merchantTxnNo: t1, responseCode: '0000', amount: '100.00' }));
     equal(stateOf(first.orderId), 'success', 'a repeated return changes nothing');
 
+    // A refusal by the bank shows the bank's own code on the screen.
+    process.env.ICICI_PG_KEY = 'not-the-bank-key';
+    const refused = await demo.post('/api/pay/online/order', { consent: true });
+    process.env.ICICI_PG_KEY = KEY;
+    equal(refused.status, 409, 'the bank refused');
+    matches(refused.body.message, /P1006 Invalid secure hash/, 'and the screen says why, in the bank\'s words');
+
     // 2. A return claiming success with a forged signature: the bank says pending, so pending.
     const second = await order();
     const t2 = txnOf(second.orderId);
