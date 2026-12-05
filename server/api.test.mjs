@@ -5445,9 +5445,13 @@ await check('the bill e-mail link and button open the bill; a reminder goes once
   const pool = new PgPool(connectionFromEnv(process.env));
   try {
     const today = isoDateInIndia();
+    // A released bill whose owner has an e-mail address: a bill with no address is skipped, by design.
     const doc = psql(`SELECT d.id FROM billing_documents d JOIN flats f ON f.id = d.flat_id
+      JOIN flat_ownership fo ON fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL
+      JOIN owners o ON o.id = fo.owner_id
       WHERE d.society_id = '${fixture.societyId}' AND d.state = 'released' AND d.opening_batch_id IS NULL
-      ORDER BY d.issued_on LIMIT 1;`).out;
+        AND d.tax_invoice_no IS NULL AND coalesce(btrim(o.email), '') <> ''
+      ORDER BY d.issued_on, d.id LIMIT 1;`).out;
     truthy(doc !== '', 'a released bill to remind about');
     const moved = psql(`UPDATE billing_documents SET issued_on = '${today}'::date, due_on = '${today}'::date + 3 WHERE id = '${doc}';`);
     equal(moved.ok, true, `its due date set three days out ${moved.out}`);
@@ -5558,6 +5562,13 @@ await check('the demo flat pays through the bank in UAT: signed request, status 
     equal(view.state, 'success', 'the status screen says so');
     await returnWith(signed({ merchantTxnNo: t1, responseCode: '0000', amount: '100.00' }));
     equal(stateOf(first.orderId), 'success', 'a repeated return changes nothing');
+
+    // A refusal by the bank shows the bank's own code on the screen.
+    process.env.ICICI_PG_KEY = 'not-the-bank-key';
+    const refused = await demo.post('/api/pay/online/order', { consent: true });
+    process.env.ICICI_PG_KEY = KEY;
+    equal(refused.status, 409, 'the bank refused');
+    matches(refused.body.message, /P1006 Invalid secure hash/, 'and the screen says why, in the bank\'s words');
 
     // 2. A return claiming success with a forged signature: the bank says pending, so pending.
     const second = await order();

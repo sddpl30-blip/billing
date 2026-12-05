@@ -87,7 +87,16 @@ export async function createOrder(
       `UPDATE payment_orders SET state = 'failed', response_code = $2, response_text = $3, updated_at = now() WHERE id = $1`,
       [orderId, result.responseCode, result.message ?? 'The bank did not accept the payment request.'],
     );
-    throw conflict(`The bank did not accept the payment request${result.message === null ? '' : `: ${result.message}`}. Please try again later.`);
+    // The bank's own code and words, so the cause is visible without a database query.
+    const raw = (result.response ?? {}) as Record<string, unknown>;
+    const detail = [
+      result.responseCode,
+      result.message ?? (typeof raw.respDescription === 'string' ? raw.respDescription : null)
+        ?? (typeof raw.raw === 'string' ? raw.raw.slice(0, 120) : null)
+        ?? (typeof raw.httpStatus === 'number' ? `HTTP ${raw.httpStatus}` : null)
+        ?? (Object.keys(raw).length > 0 ? JSON.stringify(raw).slice(0, 160) : null),
+    ].filter((x): x is string => x !== null && x !== '').join(' ');
+    throw conflict(`The bank did not accept the payment request${detail === '' ? '' : ` (${detail})`}. Please try again later.`);
   }
   await pool.query(`UPDATE payment_orders SET state = 'pending', updated_at = now() WHERE id = $1`, [orderId]);
   return { orderId, redirectUrl: result.redirectUrl };
