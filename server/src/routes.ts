@@ -51,7 +51,7 @@ import {
   ageing, balanceSheet, collectionSummary, gstSummary, incomeAndExpenditure, memberStatement,
   tdsSummary, trialBalance,
 } from './reports';
-import { conversionMode, gstTreatment, invoicePrefix, readSettings, writeSetting } from './settings';
+import { conversionMode, gstTreatment, invoicePrefix, readSettings, taxIdentityConfirmed, writeSetting } from './settings';
 import { BULK_PAYMENTS_MAX_BYTES, checkBulkPayments } from './bulkPayments';
 
 export interface RouteDependencies {
@@ -1250,6 +1250,12 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         ORDER BY f.flat_no`,
       [principal.societyId, period],
     );
+    if (!(await taxIdentityConfirmed(pool, principal.societyId))) {
+      throw conflict(
+        'Tax invoice e-mails are held until the society\'s GSTIN, registration number and PAN are confirmed. ' +
+        'Check them in Society profile, then set "Tax identity confirmed" in Settings & GST and have a second person approve it.',
+      );
+    }
     const batch = pending.rows.slice(0, input.limit ?? 25);
     const results: Array<{ documentId: string; outcome: string; note: string }> = [];
     for (const row of batch) {

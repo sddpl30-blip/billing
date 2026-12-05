@@ -5297,6 +5297,15 @@ await check('an owner\'s e-mail is corrected without a sale, bills go to every a
 
 suite('tax invoice on payment: approval queue');
 
+// Tax invoice e-mails are held until the tax identity is confirmed and approved.
+const confirmTaxIdentity = (societyId, on) => psql(on
+  ? `INSERT INTO society_settings (society_id, key, value, approved_by, approved_on)
+       VALUES ('${societyId}', 'billing.taxIdentityConfirmed', 'true'::jsonb,
+               (SELECT u.id FROM users u JOIN user_roles r ON r.user_id = u.id WHERE u.society_id = '${societyId}' AND r.role = 'treasurer' LIMIT 1), current_date)
+     ON CONFLICT (society_id, key) DO UPDATE SET value = EXCLUDED.value, approved_by = EXCLUDED.approved_by, approved_on = EXCLUDED.approved_on;`
+  : `DELETE FROM society_settings WHERE society_id = '${societyId}' AND key = 'billing.taxIdentityConfirmed';`);
+confirmTaxIdentity(oFixture.societyId, true);
+
 await check('with conversion mode "approval" a payment queues the tax invoice; the treasurer issues it, nobody approves their own, and what is owed nets the payment', async () => {
   const flat = oFlat('B-102');
   const docRun = await oManager.post('/api/billing/run', { period: 'Jun 2026', issuedOn: '2026-10-05', flatIds: [flat.id] });
@@ -5447,6 +5456,18 @@ await check('a month\'s tax invoices are issued for every flat at once, numbered
   // Issuing e-mails nobody; Send is the office's step.
   equal(oCount(`SELECT count(*) FROM audit_log WHERE society_id = '${oFixture.societyId}' AND action = 'tax-invoice.email' AND subject_id IN
     (${flats.map(f => `'${docOf(f).documentId}'`).join(',')});`), 0, 'nothing was e-mailed by issuing');
+  // Held while the society's tax identity is not confirmed: nothing goes out.
+  confirmTaxIdentity(oFixture.societyId, false);
+  const held = await oTreasurer.post('/api/billing/periods/Aug%202026/send-tax-invoices', {});
+  equal(held.status, 409, 'sending is refused while the tax identity is not confirmed');
+  matches(held.body.message, /GSTIN, registration number and PAN/, 'and says what to confirm');
+  const oneHeld = (await oTreasurer.get('/api/billing/periods/Aug%202026/tax-invoices')).body.rows.find(r => r.state === 'tax-invoice');
+  const resendHeld = await oTreasurer.post(`/api/billing/documents/${oneHeld.documentId}/resend-tax-invoice`, {});
+  equal(resendHeld.body.email, 'held', 'a single resend is held too');
+  // Unapproved is not enough: a second person must sign it off.
+  psql(`INSERT INTO society_settings (society_id, key, value) VALUES ('${oFixture.societyId}', 'billing.taxIdentityConfirmed', 'true'::jsonb);`);
+  equal((await oTreasurer.post('/api/billing/periods/Aug%202026/send-tax-invoices', {})).status, 409, 'ticked but not approved: still held');
+  confirmTaxIdentity(oFixture.societyId, true);
   const sent = await oTreasurer.post('/api/billing/periods/Aug%202026/send-tax-invoices', {});
   equal(sent.status, 200, 'send');
   equal(sent.body.attempted, 3, 'all three were tried');

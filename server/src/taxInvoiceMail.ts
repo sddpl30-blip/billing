@@ -12,10 +12,11 @@
 import { audit } from './audit';
 import { ownerMailSql, recipientsOf } from './contactEmails';
 import { generateDocument } from './documents';
+import { taxIdentityConfirmed } from './settings';
 import type { PgPool } from './pg';
 import type { EmailProvider } from './providers/email';
 
-export type MailOutcome = 'sent' | 'failed' | 'blocked' | 'in-app';
+export type MailOutcome = 'sent' | 'failed' | 'blocked' | 'in-app' | 'held';
 
 export interface MailResult { readonly outcome: MailOutcome; readonly note: string }
 
@@ -23,6 +24,14 @@ export async function emailTaxInvoice(
   pool: PgPool, email: EmailProvider,
   input: { societyId: string; documentId: string; userId: string | null; userLabel: string; requestId: string; today: string },
 ): Promise<MailResult> {
+  // Held until the society's tax identity is confirmed: nothing is sent and
+  // nothing is recorded as an attempt, so the invoice stays "not sent yet".
+  if (!(await taxIdentityConfirmed(pool, input.societyId))) {
+    return {
+      outcome: 'held',
+      note: 'Not sent: tax invoice e-mails are held until the society\'s GSTIN, registration number and PAN are confirmed (Settings & GST: "Tax identity confirmed", approved by a second person).',
+    };
+  }
   // Read and render in one transaction; the send and its record are separate,
   // so a failed send can never undo an issued invoice.
   const prepared = await pool.transaction(async (tx) => {

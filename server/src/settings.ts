@@ -106,6 +106,7 @@ export const SETTING_KEYS = {
   ARREARS_LABEL_DATE: 'billing.arrearsLabelDate',
   CONVERSION_MODE: 'billing.conversionMode',
   REMINDER_DAYS: 'billing.reminderDaysBefore',
+  TAX_IDENTITY_CONFIRMED: 'billing.taxIdentityConfirmed',
 } as const;
 
 /**
@@ -257,6 +258,18 @@ export async function reminderDaysBefore(tx: Queryable, societyId: string): Prom
   const row = await readOne(tx, societyId, SETTING_KEYS.REMINDER_DAYS);
   const value = row?.value;
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 15 ? value : null;
+}
+
+/**
+ * Whether tax invoices may be e-mailed: the society's GSTIN, registration
+ * number and PAN in the Society profile have been checked against the real
+ * certificates, recorded as this setting set to true and signed off by a
+ * second person. Until then every tax invoice e-mail is held, so no owner
+ * receives an invoice carrying a placeholder registration.
+ */
+export async function taxIdentityConfirmed(tx: Queryable, societyId: string): Promise<boolean> {
+  const row = await readOne(tx, societyId, SETTING_KEYS.TAX_IDENTITY_CONFIRMED);
+  return row?.value === true && row.approved;
 }
 
 export async function dueDays(tx: Queryable, societyId: string): Promise<number> {

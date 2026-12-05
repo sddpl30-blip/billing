@@ -35,6 +35,10 @@ const KNOWN: Record<string, { label: string; treatment: boolean; help: string }>
     label: 'When tax invoices are issued', treatment: false,
     help: '"immediate": a payment turns the proforma into a tax invoice at once (as before). "approval": the payment waits as a request in the treasurer\'s Tax invoices queue; the tax invoice is numbered, posted and e-mailed only when the treasurer approves. "on release": the month\'s tax invoices are issued for every flat when the bills are released (or with the Generate button in Tax invoices), and are e-mailed only when you press Send. Takes effect when saved. GST is worked out on the whole invoice at conversion in every mode.',
   },
+  'billing.taxIdentityConfirmed': {
+    label: 'Tax identity confirmed', treatment: true,
+    help: 'Tick only after checking the GSTIN, registration number and PAN in Society profile against the real certificates. Until it is ticked and approved by a second person, no tax invoice is e-mailed to anyone.',
+  },
   'billing.reminderDaysBefore': {
     label: 'Reminder before due date (days)', treatment: false,
     help: 'Owners of unpaid bills are e-mailed a reminder, with a Pay online button, this many days before the due date (1 to 15). Each bill is reminded once. Leave unset for no reminders. Takes effect when saved.',
@@ -77,10 +81,14 @@ const PAYMENT_TERMS = ['billing.dueDays', 'billing.sinkingFundPercent'];
 const ARREARS_LABEL = 'billing.arrearsLabelDate';
 const CONVERSION_MODE = 'billing.conversionMode';
 const REMINDER_DAYS = 'billing.reminderDaysBefore';
+const TAX_IDENTITY = 'billing.taxIdentityConfirmed';
 /** Working settings: they take effect when saved and carry no sign-off. */
 const NO_SIGN_OFF = [ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS];
 
 function describe(key: string, value: unknown): string {
+  if (key === TAX_IDENTITY) {
+    return value === true ? 'Confirmed: tax invoices may be e-mailed once approved' : 'Not confirmed: every tax invoice e-mail is held';
+  }
   if (key === REMINDER_DAYS) {
     return typeof value === 'number' ? `${value} day${value === 1 ? '' : 's'} before the due date` : 'Off: no reminder e-mails';
   }
@@ -128,7 +136,7 @@ export function SettingsSection({ ctx }: { ctx: OfficeContext }) {
   // The two treatments are always listed: absent is a real state with a
   // meaning (no GST; fund credited directly) that someone may need to change.
   const rows: Array<Setting | { key: string; missing: true }> = [
-    ...[GST, FUNDS_THROUGH_INCOME, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS]
+    ...[GST, FUNDS_THROUGH_INCOME, TAX_IDENTITY, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS]
       .filter(k => !stored.some(s => s.key === k))
       .map(k => ({ key: k, missing: true as const })),
     ...stored,
@@ -265,7 +273,7 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
   const [roundToRupee, setRoundToRupee] = useState(gst.roundToRupee === true);
   const [flag, setFlag] = useState(current === true);
   const [text, setText] = useState(
-    settingKey === GST || settingKey === FUNDS_THROUGH_INCOME ? ''
+    settingKey === GST || settingKey === FUNDS_THROUGH_INCOME || settingKey === TAX_IDENTITY ? ''
       : current === undefined ? '' : typeof current === 'string' ? current : JSON.stringify(current),
   );
   const [note, setNote] = useState('');
@@ -295,7 +303,7 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
       }
       return value;
     }
-    if (settingKey === FUNDS_THROUGH_INCOME) return flag;
+    if (settingKey === FUNDS_THROUGH_INCOME || settingKey === TAX_IDENTITY) return flag;
     if (settingKey === 'billing.invoicePrefix') return text.trim();
     if (settingKey === CONVERSION_MODE) {
       if (text !== 'immediate' && text !== 'approval' && text !== 'on-release') throw new Error('Choose immediate, approval or on release.');
@@ -390,7 +398,15 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
           <label htmlFor="gov-fund-income" className="text-sm text-[var(--mv-ink)]">Credit fund contributions to income, appropriated later</label>
         </div>
       )}
-      {settingKey !== GST && settingKey !== FUNDS_THROUGH_INCOME && (
+      {settingKey === TAX_IDENTITY && (
+        <div className="flex items-start gap-2">
+          <input id="gov-tax-identity" type="checkbox" data-autofocus checked={flag} onChange={e => setFlag(e.target.checked)} className="mt-0.5 w-4 h-4 accent-[var(--mv-accent)]" />
+          <label htmlFor="gov-tax-identity" className="text-sm text-[var(--mv-ink)]">
+            I have checked the GSTIN, registration number and PAN in Society profile against the certificates
+          </label>
+        </div>
+      )}
+      {settingKey !== GST && settingKey !== FUNDS_THROUGH_INCOME && settingKey !== TAX_IDENTITY && (
         <div>
           <label htmlFor="gov-setting-value" className={labelClass}>{KNOWN[settingKey] === undefined ? 'Value (JSON)' : 'Value'}</label>
           {settingKey === CONVERSION_MODE
