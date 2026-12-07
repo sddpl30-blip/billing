@@ -7,8 +7,7 @@ import { TopNoteField } from './TopNoteField';
 import { FlatImportDialog, downloadFlatTemplate } from './FlatImportDialog';
 import {
   Badge, Button, Card, FormDialog, LoadState, Table, cellClass, inputClass, labelClass,
-  todayInIndia, useLoad, useWrite,
-} from './ui';
+  todayInIndia, useLoad, useWrite, refusalOf } from './ui';
 
 /** Flats and who holds them. Dues stay with the flat when the owner changes. */
 export function FlatsSection({ ctx }: { ctx: OfficeContext }) {
@@ -145,7 +144,15 @@ export function FlatsSection({ ctx }: { ctx: OfficeContext }) {
           busy={busy === 'contact'}
           onClose={() => setContact(null)}
           onSubmit={async input => {
-            const done = await run('contact', () => editContact(ctx.client, contact.id, input), r => (r as { note: string }).note);
+            const done = await run('contact', () => editContact(ctx.client, contact.id, input).catch(async (err: unknown) => {
+              // The address is another owner record's: offer "same owner, several flats".
+              const message = refusalOf(err);
+              if (/already the primary address of another owner/.test(message) &&
+                window.confirm(`${message}\n\nOK = same person or company: link flat ${contact.flatNo} to that owner. Its future bills carry that owner's name and GSTIN.\nCancel = change nothing.`)) {
+                return editContact(ctx.client, contact.id, { ...input, linkToExisting: true });
+              }
+              throw err;
+            }), r => (r as { note: string }).note);
             if (done) setContact(null);
           }}
         />

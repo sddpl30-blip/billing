@@ -295,6 +295,12 @@ export function createEditRoutes(deps: EditDependencies): RouteDefinition[] {
       phone: v.string({ max: 20 }).optional(),
       gstin: v.string({ max: 20 }).optional(),
       reason: v.text({ max: 300 }).optional(),
+      /**
+       * The address already belongs to another owner record and it is the same
+       * person or company: the flat is moved to that owner (one owner, several
+       * flats) instead of keeping a duplicate record with a made-up address.
+       */
+      linkToExisting: v.boolean().optional(),
     }));
     if (input.emails === undefined && input.phone === undefined && input.gstin === undefined) throw badRequest('Nothing to change.');
     // Blank clears it. Otherwise it must be a real GSTIN, with the state code and check character right.
@@ -334,18 +340,56 @@ export function createEditRoutes(deps: EditDependencies): RouteDefinition[] {
         throw badRequest('More than one address needs database migration 015. Run docs/neon/015-apply.sql in Neon once.');
       }
       if (list !== null && list[0] !== b.email.toLowerCase()) {
-        const taken = await tx.query<{ flat_no: string | null }>(
-          `SELECT (SELECT f2.flat_no FROM flat_ownership fo2 JOIN flats f2 ON f2.id = fo2.flat_id
-                    WHERE fo2.owner_id = o.id AND fo2.held_until IS NULL LIMIT 1) AS flat_no
+        const taken = await tx.query<{ id: string; full_name: string; extra: string | null; flats: string | null }>(
+          `SELECT o.id, o.full_name, ${withExtra ? 'o.extra_emails' : 'NULL::text'} AS extra,
+                  (SELECT string_agg(f2.flat_no, ', ' ORDER BY f2.flat_no) FROM flat_ownership fo2 JOIN flats f2 ON f2.id = fo2.flat_id
+                    WHERE fo2.owner_id = o.id AND fo2.held_until IS NULL) AS flats
              FROM owners o WHERE o.society_id = $1 AND lower(o.email) = $2 AND o.id <> $3`,
           [principal.societyId, list[0], ownerId],
         );
-        if (taken.rows[0] !== undefined) {
+        const other = taken.rows[0];
+        if (other !== undefined && input.linkToExisting !== true) {
           throw conflict(
-            `${list[0]} is already the primary address of another owner` +
-            `${taken.rows[0].flat_no === null ? '' : ` (flat ${taken.rows[0].flat_no})`}. ` +
-            'Put it after another address as an additional one, or correct that owner first.',
+            `${list[0]} is already the primary address of another owner: ${other.full_name}` +
+            `${other.flats === null ? '' : ` (flat ${other.flats})`}. ` +
+            `If that is the same person or company, link flat ${held.rows[0].flat_no} to that owner (one owner, several flats); ` +
+            'otherwise put the address after another one as an additional address.',
           );
+        }
+        if (other !== undefined) {
+          // The same owner holding one more flat: the flat's current tenure is
+          // pointed at the existing record. No sale, no ledger entry; bills
+          // already issued keep the copy they were issued with.
+          await tx.query(
+            `UPDATE flat_ownership SET owner_id = $3
+              WHERE flat_id = $1 AND owner_id = $2 AND role = 'owner' AND held_until IS NULL`,
+            [ctx.params.id, ownerId, other.id],
+          );
+          const stillHolds = await tx.query(
+            'SELECT 1 FROM flat_ownership WHERE owner_id = $1 AND held_until IS NULL LIMIT 1', [ownerId],
+          );
+          // A login that belonged to the duplicate record follows the flat.
+          if (stillHolds.rows.length === 0) {
+            await tx.query('UPDATE users SET owner_id = $2 WHERE owner_id = $1', [ownerId, other.id]);
+          }
+          // Any further addresses typed are added to that owner's.
+          if (withExtra && list.length > 1) {
+            const merged = [...new Set([...(other.extra === null || other.extra === '' ? [] : other.extra.split(/[,;]\s*/)), ...list.slice(1)]
+              .map(e => e.trim().toLowerCase()).filter(e => e !== '' && e !== list[0]))];
+            await tx.query('UPDATE owners SET extra_emails = $3 WHERE id = $1 AND society_id = $2',
+              [other.id, principal.societyId, merged.length === 0 ? null : merged.slice(0, 7).join(', ')]);
+          }
+          await audit(tx, {
+            societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+            action: 'owner.link', subjectTable: 'flat_ownership', subjectId: ctx.params.id,
+            detail: {
+              flat: held.rows[0].flat_no, reason: input.reason?.trim() ?? 'same owner, one address',
+              from: { ownerId, name: (await tx.query<{ full_name: string }>('SELECT full_name FROM owners WHERE id = $1', [ownerId])).rows[0]?.full_name ?? null, emails: wasEmails.join(', ') },
+              to: { ownerId: other.id, name: other.full_name, email: list[0] },
+            },
+            requestId: ctx.requestId,
+          });
+          return { flat: held.rows[0].flat_no, emails: list, linkedTo: other.full_name };
         }
       }
       if (list !== null) {
@@ -376,8 +420,15 @@ export function createEditRoutes(deps: EditDependencies): RouteDefinition[] {
         },
         requestId: ctx.requestId,
       });
-      return { flat: held.rows[0].flat_no, emails: list };
+      return { flat: held.rows[0].flat_no, emails: list, linkedTo: null as string | null };
     });
+    if (result.linkedTo !== null) {
+      return ok({
+        ...result,
+        note: `Flat ${result.flat} now belongs to the owner record of ${result.linkedTo} (${result.emails?.[0] ?? ''}): one owner, several flats. ` +
+          'Future bills of this flat carry that owner\'s name and GSTIN. Nothing else changed: no ledger entry, issued bills unchanged.',
+      });
+    }
     return ok({
       ...result,
       note: `Contact for flat ${result.flat} updated. Nothing else changed: no ownership, no ledger entry. ` +
