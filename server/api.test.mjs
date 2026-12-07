@@ -5811,6 +5811,85 @@ await check('the demo flat pays through the bank in UAT: signed request, status 
   equal((await resident.get('/api/pay')).body.gateway.available, false, 'unconfigured: not offered');
 });
 
+suite('re-issuing a month of tax invoices with the corrected address');
+
+await check('old invoices are cancelled with credit notes and issued again under new numbers, same amounts, payments carried over, nothing e-mailed; a sample changes nothing', async () => {
+  const flats = [oFlat('A-201'), oFlat('C-302')];
+  const run = await oManager.post('/api/billing/run', { period: 'May 2026', issuedOn: '2026-05-05', flatIds: flats.map(f => f.id) });
+  equal(run.status, 201, `run ${JSON.stringify(run.body).slice(0, 200)}`);
+  equal(run.body.issued.length, 2, `two billed; skipped ${JSON.stringify(run.body.skipped)}`);
+  for (const i of run.body.issued) {
+    equal((await oTreasurer.post(`/api/billing/documents/${i.documentId}/approve`, { on: '2026-05-05' })).status, 200, 'approved');
+    equal((await oTreasurer.post(`/api/billing/documents/${i.documentId}/release`, { channel: 'in-app' })).status, 200, 'released');
+  }
+  psql(`UPDATE societies SET address = 'Old Address, New Town, Kolkata' WHERE id = '${oFixture.societyId}';`);
+  equal((await oTreasurer.post('/api/billing/periods/May%202026/generate-tax-invoices', {})).body.issued, 2, 'issued under the old address and series');
+  const oldDocs = psql(`SELECT d.id || '|' || d.tax_invoice_no || '|' || d.gross || '|' || f.flat_no FROM billing_documents d JOIN flats f ON f.id = d.flat_id
+    WHERE d.society_id = '${oFixture.societyId}' AND d.period = 'May 2026' AND d.state = 'tax-invoice' ORDER BY f.flat_no;`).out.split('\n').map(l => l.split('|'));
+  const [paidId, paidNo, paidGross, paidFlatNo] = oldDocs[0];
+  const paidFlat = flats.find(f => f.flatNo === paidFlatNo);
+  // Everything the flat owes, so this invoice is paid whatever older dues come first.
+  const flatOwes = Number(psql(`SELECT COALESCE(SUM(debit - credit), 0) FROM journal_postings WHERE society_id = '${oFixture.societyId}' AND account_code = '1100' AND party = '${paidFlatNo}';`).out);
+  // A receipt also turns the flat's other released bills into invoices and pays them first.
+  const pendingBills = Number(psql(`SELECT COALESCE(SUM(gross), 0) FROM billing_documents WHERE flat_id = '${paidFlat.id}' AND state IN ('approved', 'released');`).out);
+  const pay = await oManager.post('/api/payments', { flatId: paidFlat.id, amountPaise: flatOwes + pendingBills, receivedOn: (await import('../.server-build/src/accounting/clock.js')).isoDateInIndia(), method: 'upi', instrumentRef: 'REISSUE-T' },
+    { 'Idempotency-Key': `reissue-${oStamp}` });
+  equal(pay.status, 201, `one flat paid ${JSON.stringify(pay.body).slice(0, 160)}`);
+  const outstandingOf = (no) => Number(psql(`SELECT COALESCE(SUM(debit - credit), 0) FROM journal_postings WHERE society_id = '${oFixture.societyId}' AND account_code = '1100' AND doc_ref = '${no}';`).out);
+  equal(outstandingOf(paidNo), 0, 'paid in full');
+
+  // The profile is corrected, and the series set.
+  psql(`UPDATE societies SET address = '3 NSC Bose Road, Tollygunge, Kolkata' WHERE id = '${oFixture.societyId}';`);
+  equal((await oSecretary.put('/api/settings/billing.invoicePrefix', { value: 'MVRA/TI' })).status, 200, 'series prefix');
+  const emailsBefore = oCount(`SELECT count(*) FROM audit_log WHERE society_id = '${oFixture.societyId}' AND action = 'tax-invoice.email';`);
+  const docsBefore = oCount(`SELECT count(*) FROM billing_documents WHERE society_id = '${oFixture.societyId}';`);
+
+  equal((await oManager.get('/api/billing/periods/May%202026/reissue')).status, 403, 'not for the manager');
+  const plan = (await oTreasurer.get('/api/billing/periods/May%202026/reissue')).body;
+  equal(plan.counts.ready, 2, 'dry run: two to re-issue');
+  equal(plan.counts.paidOrPartlyPaid, 1, 'one of them paid');
+  equal(plan.totals.movedToAdvancePaise, Number(paidGross), 'its payment carried over');
+
+  // A sample: the whole re-issue done and rolled back; only the PDF comes back.
+  const sampleRes = await fetch(`${base}/api/billing/periods/May%202026/reissue/sample`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': oTreasurer.csrf,
+      Cookie: [...oTreasurer.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ') }, body: '{}',
+  });
+  equal(sampleRes.status, 200, 'the sample PDF');
+  matches(sampleRes.headers.get('x-new-invoice'), /^MVRA\/TI\/\d{4}-\d{2}\/\d{3}$/, 'a number in the new series');
+  const samplePdf = Buffer.from(await sampleRes.arrayBuffer()).toString('latin1');
+  matches(samplePdf, /3 NSC Bose Road, Tollygunge/, 'with the corrected address');
+  truthy(!/New Town/.test(samplePdf), 'and not the old one');
+  equal(oCount(`SELECT count(*) FROM billing_documents WHERE society_id = '${oFixture.societyId}';`), docsBefore, 'the sample kept nothing');
+  equal(psql(`SELECT state FROM billing_documents WHERE id = '${paidId}';`).out, 'tax-invoice', 'the old invoice is untouched by the sample');
+
+  // The real run.
+  const done = await oTreasurer.post('/api/billing/periods/May%202026/reissue', { reason: 'Address on the invoice was wrong', confirm: true });
+  equal(done.status, 200, `re-issue ${JSON.stringify(done.body).slice(0, 300)}`);
+  equal(done.body.reissued, 2, 'both re-issued');
+  const mapping = (await oTreasurer.get('/api/billing/periods/May%202026/reissue/mapping')).body.mapping;
+  equal(mapping.length, 2, 'the old and new numbers');
+  const paidMap = mapping.find(m => m.oldNo === paidNo);
+  matches(paidMap.newNo, /^MVRA\/TI\//, 'the new number');
+  truthy(paidMap.creditNoteNo !== null, 'and the credit note');
+  equal(psql(`SELECT state FROM billing_documents WHERE id = '${paidId}';`).out, 'cancelled', 'the old invoice is cancelled');
+  matches(psql(`SELECT cancelled_reason FROM billing_documents WHERE id = '${paidId}';`).out, new RegExp(`Re-issued as ${paidMap.newNo.replace(/\//g, '\\/')}`), 'naming its replacement');
+  equal(outstandingOf(paidNo), 0, 'the old invoice nets to nothing');
+  equal(outstandingOf(paidMap.newNo), 0, 'the new invoice is paid: the payment carried over');
+  equal(Number(psql(`SELECT gross FROM billing_documents WHERE tax_invoice_no = '${paidMap.newNo}' AND society_id = '${oFixture.societyId}';`).out), Number(paidGross), 'same amount');
+  const unpaidMap = mapping.find(m => m.oldNo !== paidNo);
+  equal(outstandingOf(unpaidMap.newNo), unpaidMap.grossPaise, 'the unpaid one is still owed, once');
+  equal(Number(psql(`SELECT COALESCE(SUM(credit - debit), 0) FROM journal_postings WHERE society_id = '${oFixture.societyId}' AND account_code = '2300' AND party = '${paidFlatNo}';`).out), 0, 'no advance left over');
+  equal(oCount(`SELECT count(*) FROM audit_log WHERE society_id = '${oFixture.societyId}' AND action = 'tax-invoice.email';`), emailsBefore, 'nothing e-mailed');
+  const newPdf = Buffer.from(await (await fetch(`${base}/api/billing/documents/${psql(`SELECT id FROM billing_documents WHERE tax_invoice_no = '${paidMap.newNo}' AND society_id = '${oFixture.societyId}';`).out}/pdf`, {
+    headers: { Cookie: [...oTreasurer.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ') } })).arrayBuffer()).toString('latin1');
+  matches(newPdf, /3 NSC Bose Road, Tollygunge/, 'the stored new PDF has the corrected address');
+  truthy(newPdf.includes(`This invoice replaces ${paidNo}`), 'and names the invoice it replaces');
+  equal((await oTreasurer.get('/api/billing/periods/May%202026/reissue')).body.counts.ready, 0, 'a second run finds nothing to do');
+
+  psql(`DELETE FROM society_settings WHERE society_id = '${oFixture.societyId}' AND key = 'billing.invoicePrefix';`);
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {

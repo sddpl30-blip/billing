@@ -41,6 +41,7 @@ import { formatRupees, percentOf } from '../../src/accounting/money';
 import { ownerMailSql, recipientsOf } from './contactEmails';
 import { emailTaxInvoice } from './taxInvoiceMail';
 import { issueForPeriod, issueTaxInvoice } from './taxInvoiceIssue';
+import { reissueCandidates, reissueMapping, reissueOne, reissueSample } from './reissue';
 import { htmlWithPayButton, payLink } from './residentPay';
 import { alignDueDatesOnRelease, listDocuments, migrationApplied, runBilling } from './billing';
 import { cancellationCreditNote, generateDocument } from './documents';
@@ -1279,6 +1280,108 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       results.push({ documentId: row.id, outcome: mailed.outcome, note: mailed.note });
     }
     return ok({ attempted: results.length, remaining: pending.rows.length - results.length, results });
+  });
+
+  // --- re-issuing a month's tax invoices under new numbers ---------------------
+
+  const needReissue = (ctx: RequestContext): Principal => {
+    const principal = need(ctx, 'billing.cancel');
+    requirePermission(principal, 'billing.convert');
+    return principal;
+  };
+
+  /** Dry run: which invoices would be cancelled and issued again, and which are left alone. Writes nothing. */
+  const reissuePlan = route('GET', '/api/billing/periods/:period/reissue', async (ctx) => {
+    const principal = needReissue(ctx);
+    const period = periodOf(ctx.params.period);
+    const on = isoDateInIndia();
+    const plan = await reissueCandidates(pool, { societyId: principal.societyId, period, on });
+    const ready = plan.candidates.filter(c => c.blocked === null);
+    return ok({
+      period, on, newSeries: `${plan.stem}/…`,
+      counts: {
+        found: plan.candidates.length,
+        ready: ready.length,
+        leftAlone: plan.candidates.length - ready.length,
+        paidOrPartlyPaid: ready.filter(c => c.settledPaise > 0).length,
+        withoutEmail: ready.filter(c => c.emails.length === 0).length,
+      },
+      totals: {
+        grossPaise: ready.reduce((sum, c) => sum + c.grossPaise, 0),
+        movedToAdvancePaise: ready.reduce((sum, c) => sum + c.settledPaise, 0),
+      },
+      leftAlone: plan.candidates.filter(c => c.blocked !== null).map(c => ({ flatNo: c.flatNo, taxInvoiceNo: c.taxInvoiceNo, why: c.blocked })),
+      rows: plan.candidates.map(c => ({
+        documentId: c.documentId, flatNo: c.flatNo, taxInvoiceNo: c.taxInvoiceNo, proformaNo: c.proformaNo,
+        grossPaise: c.grossPaise, settledPaise: c.settledPaise, emails: c.emails, blocked: c.blocked,
+      })),
+      done: await reissueMapping(pool, { societyId: principal.societyId, period }),
+    });
+  });
+
+  /** A sample: one invoice re-issued inside a transaction that is rolled back; the new PDF is returned. */
+  const reissueSamplePdf = route('POST', '/api/billing/periods/:period/reissue/sample', async (ctx) => {
+    const principal = needReissue(ctx);
+    const input = ctx.body(v.object({ documentId: v.uuid().optional(), reason: v.text({ max: 300 }).optional() }));
+    const period = periodOf(ctx.params.period);
+    const on = isoDateInIndia();
+    const plan = await reissueCandidates(pool, { societyId: principal.societyId, period, on });
+    const pick = plan.candidates.find(c => c.blocked === null && (input.documentId === undefined || c.documentId === input.documentId));
+    if (pick === undefined) throw badRequest('No invoice of that month can be re-issued.');
+    const sample = await reissueSample(pool, {
+      societyId: principal.societyId, documentId: pick.documentId, on, reason: input.reason ?? 'Sample (not kept)',
+      userId: principal.userId, userLabel: principal.email, requestId: ctx.requestId,
+    });
+    return {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `inline; filename="SAMPLE-${sample.newNo.replace(/[^A-Za-z0-9.-]/g, '-')}.pdf"`,
+        'X-Old-Invoice': sample.oldNo, 'X-New-Invoice': sample.newNo, 'X-Sample-Only': 'true',
+      },
+      body: sample.pdf,
+    };
+  });
+
+  /** The real run, in batches: each invoice in its own transaction. Never e-mails. */
+  const reissueRun = route('POST', '/api/billing/periods/:period/reissue', async (ctx) => {
+    const principal = needReissue(ctx);
+    const input = ctx.body(v.object({
+      reason: v.text({ max: 300 }), confirm: v.boolean(), limit: v.int({ min: 1, max: 40 }).optional(),
+    }));
+    if (!input.confirm) throw badRequest('Confirm the re-issue.');
+    if (input.reason.trim() === '') throw badRequest('Give the reason (it is printed on the cancellation).');
+    const period = periodOf(ctx.params.period);
+    const on = isoDateInIndia();
+    const plan = await reissueCandidates(pool, { societyId: principal.societyId, period, on });
+    const ready = plan.candidates.filter(c => c.blocked === null);
+    const batch = ready.slice(0, input.limit ?? 20);
+    const results: Array<{ flatNo: string; oldNo: string; ok: boolean; newNo?: string; error?: string }> = [];
+    for (const c of batch) {
+      try {
+        const done = await pool.transaction(tx => reissueOne(tx, {
+          societyId: principal.societyId, documentId: c.documentId, on, reason: input.reason.trim(),
+          userId: principal.userId, userLabel: principal.email, requestId: ctx.requestId,
+        }));
+        results.push({ flatNo: c.flatNo, oldNo: done.oldNo, ok: true, newNo: done.newNo });
+      } catch (err) {
+        results.push({ flatNo: c.flatNo, oldNo: c.taxInvoiceNo, ok: false, error: err instanceof Error ? err.message : 'failed' });
+      }
+    }
+    const reissued = results.filter(r => r.ok).length;
+    return ok({ reissued, failed: results.length - reissued, remaining: ready.length - batch.length, results });
+  });
+
+  const reissueMap = route('GET', '/api/billing/periods/:period/reissue/mapping', async (ctx) => {
+    const principal = needReissue(ctx);
+    const period = periodOf(ctx.params.period);
+    const mapping = await reissueMapping(pool, { societyId: principal.societyId, period });
+    if (ctx.query.get('format') === 'csv') {
+      const csv = ['flat,old_invoice,new_invoice,credit_note,amount_inr,at',
+        ...mapping.map(m => [m.flatNo, m.oldNo, m.newNo, m.creditNoteNo ?? '', (m.grossPaise / 100).toFixed(2), m.at].join(','))].join('\n');
+      return { status: 200, headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="reissue-${period.replace(' ', '-')}.csv"` }, body: Buffer.from(csv, 'utf8') };
+    }
+    return ok({ period, mapping });
   });
 
   /** Sends an issued tax invoice again (after an address was corrected or unblocked). */
@@ -3259,6 +3362,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     billingRun, listBillingDocuments, approveDocument, releaseDocument, convertDocument,
     taxInvoiceQueue, approveTaxInvoices, resendTaxInvoice,
     periodTaxInvoices, generatePeriodTaxInvoices, sendPeriodTaxInvoices,
+    reissuePlan, reissueSamplePdf, reissueRun, reissueMap,
     cancelDocument, cancelUnsentPeriod,
     recordPayment, importPayments, listPayments, reversePayment,
     listReceiptRequests, requestReceipt, decideReceiptRequest, documentDispatches,
