@@ -5884,6 +5884,7 @@ await check('old invoices are cancelled with credit notes and issued again under
   const newPdf = Buffer.from(await (await fetch(`${base}/api/billing/documents/${psql(`SELECT id FROM billing_documents WHERE tax_invoice_no = '${paidMap.newNo}' AND society_id = '${oFixture.societyId}';`).out}/pdf`, {
     headers: { Cookie: [...oTreasurer.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ') } })).arrayBuffer()).toString('latin1');
   matches(newPdf, /3 NSC Bose Road, Tollygunge/, 'the stored new PDF has the corrected address');
+  truthy(newPdf.includes(`This invoice replaces ${paidNo}`), 'and names the invoice it replaces');
   equal((await oTreasurer.get('/api/billing/periods/May%202026/reissue')).body.counts.ready, 0, 'a second run finds nothing to do');
 
   psql(`DELETE FROM society_settings WHERE society_id = '${oFixture.societyId}' AND key = 'billing.invoicePrefix';`);

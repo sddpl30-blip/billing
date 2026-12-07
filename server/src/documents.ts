@@ -103,6 +103,8 @@ export interface TaxInvoiceDetails {
   readonly items: ReadonlyArray<{ readonly label: string; readonly basic: number; readonly tax: number; readonly taxable: boolean }>;
   /** Why no GST is on this invoice, when there is none. */
   readonly noGstReason: string | null;
+  /** The cancelled invoice this one was issued in place of, when it is a re-issue. */
+  readonly replaces?: string | null;
 }
 
 export interface ProformaDetails {
@@ -638,6 +640,7 @@ function renderTaxInvoiceInAssociationFormat(payload: InvoicePayload, ti: TaxInv
   page.down(16);
   const notes = [
     'All figures are in Indian Rupees.',
+    ...(ti.replaces === undefined || ti.replaces === null ? [] : [`This invoice replaces ${ti.replaces}, which is cancelled. The amount is unchanged.`]),
     ...(ti.noGstReason === null ? [] : [ti.noGstReason]),
     ...(payload.taxRoundedToRupee === true ? ['CGST and SGST are each rounded to the nearest rupee.'] : []),
     ...(payload.payment === undefined ? [] : [
@@ -1028,7 +1031,7 @@ export async function invoicePayload(
     ? await taxInvoiceDetails(tx, {
         societyId: input.societyId, row: {
           flatNo: row.flat_no, period: row.period, issuedOn: row.issued_on, convertedOn: row.converted_on,
-          area: row.area, ownerGstin: row.owner_gstin, cgst, sgst,
+          area: row.area, ownerGstin: row.owner_gstin, cgst, sgst, taxInvoiceNo: row.tax_invoice_no ?? undefined,
         },
         lines, society,
       })
@@ -1090,7 +1093,7 @@ async function taxInvoiceDetails(
     societyId: string;
     row: {
       flatNo: string; period: string; issuedOn: string; convertedOn: string | null; area: string | null;
-      ownerGstin: string | null; cgst: number; sgst: number;
+      ownerGstin: string | null; cgst: number; sgst: number; taxInvoiceNo?: string;
     };
     lines: ReadonlyArray<{ head: string; label: string; amount: number; taxable: boolean }>;
     society: InvoicePayload['society'];
@@ -1138,6 +1141,13 @@ async function taxInvoiceDetails(
       taxable: line.taxable,
     })),
     noGstReason,
+    replaces: input.row.taxInvoiceNo === undefined ? null : (await tx.query<{ tax_invoice_no: string; credit: string | null }>(
+      `SELECT d.tax_invoice_no,
+              (SELECT a.note_no FROM invoice_adjustments a WHERE a.document_id = d.id ORDER BY a.note_no LIMIT 1) AS credit
+         FROM billing_documents d
+        WHERE d.society_id = $1 AND d.state = 'cancelled' AND d.cancelled_reason LIKE $2 LIMIT 1`,
+      [input.societyId, `Re-issued as ${input.row.taxInvoiceNo} %`],
+    )).rows.map(r => (r.credit === null ? r.tax_invoice_no : `${r.tax_invoice_no} (credit note ${r.credit})`))[0] ?? null,
   };
 }
 

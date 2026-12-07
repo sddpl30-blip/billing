@@ -184,14 +184,15 @@ export async function reissueOne(
     societyId: input.societyId, documentId: newId, on: input.on, postedBy: input.userId, postedByLabel: input.userLabel,
   });
 
-  // 4. The new PDF, as the profile now stands.
-  await generateDocument(tx, { societyId: input.societyId, kind: 'tax-invoice', documentId: newId, asAt: input.on, reprint: false });
-
-  // 5. The pair, on both records.
+  // 4. The pair on the old record, before the new PDF, which names what it replaces.
   await tx.query(
     `UPDATE billing_documents SET cancelled_reason = $2 WHERE id = $1`,
     [input.documentId, `Re-issued as ${converted.taxInvoiceNo} (credit note ${creditNoteNo ?? '-'}): ${input.reason}`],
   );
+
+  // 5. The new PDF, as the profile now stands.
+  await generateDocument(tx, { societyId: input.societyId, kind: 'tax-invoice', documentId: newId, asAt: input.on, reprint: false });
+
   await audit(tx, {
     societyId: input.societyId, actorUser: input.userId, actorLabel: input.userLabel,
     action: 'tax-invoice.reissue', subjectTable: 'billing_documents', subjectId: newId,
