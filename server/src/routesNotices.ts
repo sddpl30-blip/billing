@@ -13,6 +13,7 @@
  * by a real provider's answer.
  */
 
+import { composeHtml, composeText, topNoteText } from './emailCompose';
 import { randomUUID } from 'node:crypto';
 import type { PgPool, Queryable } from './pg';
 import type { EmailProvider } from './providers/email';
@@ -44,7 +45,10 @@ export function createNoticeRoutes(deps: NoticeDependencies): RouteDefinition[] 
       title: v.string({ min: 3, max: 120 }),
       body: v.string({ min: 1, max: 4000 }),
       email: v.boolean(),
+      /** The office's message, highlighted at the top of the e-mail. */
+      topNote: v.text({ max: 500 }).optional(),
     }));
+    const top = topNoteText(input.topNote);
     const title = input.title.trim();
     const body = input.body.trim();
     const noticeId = randomUUID();
@@ -78,7 +82,7 @@ export function createNoticeRoutes(deps: NoticeDependencies): RouteDefinition[] 
              VALUES ($1, 'email', 'notice', $2, $3, $4, $5::jsonb)`,
             [
               principal.societyId, owner.to_user, owner.email, title,
-              JSON.stringify({ ...payload, text: `${body}\n\n— Mani Vista Residents Association` }),
+              JSON.stringify({ ...payload, text: `${body}\n\n— Mani Vista Residents Association`, ...(top === '' ? {} : { topNote: top }) }),
             ],
           );
           queued += 1;
@@ -92,7 +96,7 @@ export function createNoticeRoutes(deps: NoticeDependencies): RouteDefinition[] 
         action: 'notice.publish',
         subjectTable: 'notifications',
         subjectId: noticeId,
-        detail: { title, emailed: input.email, queued },
+        detail: { title, emailed: input.email, queued, ...(top === '' ? {} : { topNote: top }) },
         requestId: ctx.requestId,
       });
       return { queued };
@@ -145,7 +149,10 @@ export function createNoticeRoutes(deps: NoticeDependencies): RouteDefinition[] 
       flats: v.array(v.string({ min: 1, max: 20 }), { min: 1, max: 1000 }).optional(),
       /** Count only, send nothing: what the screen shows before "Send". */
       preview: v.boolean().optional(),
+      /** The office's message, highlighted at the top of the e-mail. */
+      topNote: v.text({ max: 500 }).optional(),
     }));
+    const top = topNoteText(input.topNote);
     if (input.audience === 'flats' && (input.flats === undefined || input.flats.length === 0)) {
       throw badRequest('Name at least one flat.');
     }
@@ -181,7 +188,11 @@ export function createNoticeRoutes(deps: NoticeDependencies): RouteDefinition[] 
 
     if (input.preview === true) {
       const found = await recipients(pool);
-      return ok({ recipients: found.length, sample: found.slice(0, 5).map(r => r.email) });
+      const text = `${input.body.trim()}\n\n— Mani Vista Residents Association`;
+      return ok({
+        recipients: found.length, sample: found.slice(0, 5).map(r => r.email),
+        email: { subject: input.subject.trim(), text: composeText(top, text), html: composeHtml(text, { topNote: top }) },
+      });
     }
 
     const batchId = randomUUID();
@@ -193,7 +204,7 @@ export function createNoticeRoutes(deps: NoticeDependencies): RouteDefinition[] 
           `INSERT INTO notifications (society_id, channel, template, to_user, to_address, subject, payload)
            VALUES ($1, 'email', 'bulk', $2, $3, $4, $5::jsonb)`,
           [principal.societyId, r.to_user, r.email, input.subject.trim(),
-            JSON.stringify({ batchId, text, by: principal.email })],
+            JSON.stringify({ batchId, text, by: principal.email, ...(top === '' ? {} : { topNote: top }) })],
         );
       }
       await audit(tx, {
@@ -203,7 +214,7 @@ export function createNoticeRoutes(deps: NoticeDependencies): RouteDefinition[] 
         action: 'email.bulk',
         subjectTable: 'notifications',
         subjectId: batchId,
-        detail: { subject: input.subject.trim(), audience: input.audience, recipients: found.length },
+        detail: { subject: input.subject.trim(), audience: input.audience, recipients: found.length, ...(top === '' ? {} : { topNote: top }) },
         requestId: ctx.requestId,
       });
       return found.length;

@@ -3,6 +3,7 @@ import {
   AREA_BASES, addFlat, editContact, listDispatches, listFlats, readBlockList, resendBill, setOwner, unblockAddress, type AreaBasis, type FlatRow, type NewFlat, type OwnerChange,
 } from '../../../api/office/governance';
 import type { OfficeContext } from '../types';
+import { TopNoteField } from './TopNoteField';
 import { FlatImportDialog, downloadFlatTemplate } from './FlatImportDialog';
 import {
   Badge, Button, Card, FormDialog, LoadState, Table, cellClass, inputClass, labelClass,
@@ -382,11 +383,7 @@ function ResendDialog({ ctx, flat, onClose }: { ctx: OfficeContext; flat: FlatRo
         </div>
       )}
       {list.length > 0 && (
-        <div>
-          <label htmlFor="rs-topnote" className={labelClass}>Message at the top of the e-mail (optional)</label>
-          <textarea id="rs-topnote" className={inputClass} rows={2} maxLength={500} value={topNote} onChange={e => setTopNote(e.target.value)}
-            placeholder="e.g. Please ignore the earlier e-mail; this is the corrected bill." />
-        </div>
+        <TopNoteField ctx={ctx} id="rs-topnote" value={topNote} onChange={setTopNote} />
       )}
       {chosen !== '' && (
         <div className="space-y-1">

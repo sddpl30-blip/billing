@@ -203,13 +203,13 @@ export function removeLoginEmail(client: ApiClient, id: string, email: string): 
 export type BulkAudience = 'owners' | 'portal-users' | 'flats';
 
 export function previewBulkEmail(
-  client: ApiClient, input: { subject: string; body: string; audience: BulkAudience; flats?: string[] },
-): Promise<{ recipients: number; sample: string[] }> {
+  client: ApiClient, input: { subject: string; body: string; audience: BulkAudience; flats?: string[]; topNote?: string },
+): Promise<{ recipients: number; sample: string[]; email?: { subject: string; text: string; html: string } }> {
   return client.post('/api/emails/bulk', { ...input, preview: true });
 }
 
 export function sendBulkEmail(
-  client: ApiClient, input: { subject: string; body: string; audience: BulkAudience; flats?: string[] },
+  client: ApiClient, input: { subject: string; body: string; audience: BulkAudience; flats?: string[]; topNote?: string },
 ): Promise<{ queued: number; emailDelivers: boolean; note: string }> {
   return client.post('/api/emails/bulk', input);
 }
@@ -758,4 +758,24 @@ export function reissueSamplePdf(client: ApiClient, period: string, documentId?:
   return client.call<Blob>(`/api/billing/periods/${encodeURIComponent(period)}/reissue/sample`, {
     method: 'POST', body: documentId === undefined ? {} : { documentId }, expect: 'blob',
   });
+}
+
+// --- the office's message at the top of an e-mail ------------------------------
+
+export function listQuickMessages(client: ApiClient): Promise<{ messages: string[] }> {
+  return client.get('/api/email/quick-messages');
+}
+
+export function saveQuickMessages(client: ApiClient, messages: string[]): Promise<{ messages: string[] }> {
+  return client.put('/api/email/quick-messages', { messages });
+}
+
+export interface EmailPreview {
+  readonly to: string[]; readonly subject: string; readonly text: string; readonly html: string; readonly topNote: string;
+}
+
+/** The next tax invoice e-mail of the month as it would go, with the message filled in. Sends nothing. */
+export function previewPeriodTaxInvoiceEmail(client: ApiClient, period: string, topNote?: string): Promise<EmailPreview & { documentId: string }> {
+  return client.post(`/api/billing/periods/${encodeURIComponent(period)}/send-tax-invoices/preview`,
+    topNote === undefined || topNote.trim() === '' ? {} : { note: topNote.trim() });
 }

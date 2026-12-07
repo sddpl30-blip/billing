@@ -107,6 +107,7 @@ export const SETTING_KEYS = {
   CONVERSION_MODE: 'billing.conversionMode',
   REMINDER_DAYS: 'billing.reminderDaysBefore',
   TAX_IDENTITY_CONFIRMED: 'billing.taxIdentityConfirmed',
+  QUICK_MESSAGES: 'email.quickMessages',
 } as const;
 
 /**
@@ -270,6 +271,17 @@ export async function reminderDaysBefore(tx: Queryable, societyId: string): Prom
 export async function taxIdentityConfirmed(tx: Queryable, societyId: string): Promise<boolean> {
   const row = await readOne(tx, societyId, SETTING_KEYS.TAX_IDENTITY_CONFIRMED);
   return row?.value === true && row.approved;
+}
+
+/**
+ * The office's saved "quick messages" for the top of an e-mail. A working
+ * convenience, not a treatment, so no sign-off. The default list until the
+ * office saves its own.
+ */
+export async function quickMessages(tx: Queryable, societyId: string, defaults: readonly string[]): Promise<string[]> {
+  const row = await readOne(tx, societyId, SETTING_KEYS.QUICK_MESSAGES);
+  const value = row?.value;
+  return Array.isArray(value) && value.every(x => typeof x === 'string') ? value as string[] : [...defaults];
 }
 
 export async function dueDays(tx: Queryable, societyId: string): Promise<number> {

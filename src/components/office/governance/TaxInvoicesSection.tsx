@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { formatRupees } from '../../../accounting/money';
 import {
   approveTaxInvoices, generatePeriodTaxInvoices, reissuePlan, reissueSamplePdf, runReissue, listPeriodTaxInvoices, listTaxInvoiceQueue, resendTaxInvoice,
-  sendPeriodTaxInvoices, type TaxInvoiceRequest,
+  previewPeriodTaxInvoiceEmail, sendPeriodTaxInvoices, type TaxInvoiceRequest,
 } from '../../../api/office/governance';
+import { TopNoteField } from './TopNoteField';
 import type { OfficeContext } from '../types';
 import { Badge, Button, Card, LoadState, inputClass, labelClass, todayInIndia, useLoad, useWrite } from './ui';
 
@@ -15,6 +16,10 @@ const EMAIL_TAG: Record<string, { label: string; tone: 'ok' | 'warn' | 'muted'; 
   none: { label: 'Not sent yet', tone: 'muted' },
 };
 
+
+/** The default quick message, for re-issued invoices. */
+const REISSUE_NOTE = 'Please ignore the previous e-mail sent on [date] for [invoice no.]; it had a wrong address. Kindly use this corrected invoice. / ' +
+  'कृपया [date] को भेजा गया पिछला ई-मेल अनदेखा करें; उसमें पता गलत था। कृपया यह सही चालान देखें।';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const currentPeriod = (): string => {
@@ -116,7 +121,12 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
               </Button>
             )}
             {maySend && (
-              <Button disabled={busy !== null || toSend.length === 0 || data.emailsHeld} onClick={() => setReviewing(r => !r)}>
+              <Button disabled={busy !== null || toSend.length === 0 || data.emailsHeld} onClick={() => {
+                const opening = !reviewing;
+                setReviewing(opening);
+                // Re-issued invoices (PI number ending -R1): start from the "ignore the earlier e-mail" message.
+                if (opening && topNote === '' && toSend.some(r => /-R\d+$/.test(r.proformaNo))) setTopNote(REISSUE_NOTE);
+              }}>
                 {reviewing ? 'Close the review' : `Review e-mails to send (${toSend.length})`}
               </Button>
             )}
@@ -134,11 +144,8 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
                   </li>
                 ))}
               </ul>
-              <div>
-                <label htmlFor="gov-ti-topnote" className={labelClass}>Message at the top of the e-mail (optional)</label>
-                <textarea id="gov-ti-topnote" className={inputClass} rows={2} maxLength={500} value={topNote} onChange={e => setTopNote(e.target.value)}
-                  placeholder="e.g. Please ignore the tax invoice e-mailed earlier; this one replaces it (the address was wrong)." />
-              </div>
+              <TopNoteField ctx={ctx} id="gov-ti-topnote" value={topNote} onChange={setTopNote}
+                preview={() => previewPeriodTaxInvoiceEmail(ctx.client, data.period, topNote)} />
               <Button tone="primary" disabled={busy !== null} onClick={approveAndSend}>
                 {busy === 'send' ? 'Sending…' : `Approve and send ${toSend.length} e-mail${toSend.length === 1 ? '' : 's'}`}
               </Button>

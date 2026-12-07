@@ -13,12 +13,14 @@ import { audit } from './audit';
 import { ownerMailSql, recipientsOf } from './contactEmails';
 import { generateDocument } from './documents';
 import { taxIdentityConfirmed } from './settings';
+import { composeHtml, composeText, dottedDate, fillPlaceholders, topNoteText } from './emailCompose';
 import type { PgPool } from './pg';
 import type { EmailProvider } from './providers/email';
 
 export type MailOutcome = 'sent' | 'failed' | 'blocked' | 'in-app' | 'held';
 
-export interface MailResult { readonly outcome: MailOutcome; readonly note: string }
+export interface MailPreview { readonly to: string[]; readonly subject: string; readonly text: string; readonly html: string; readonly topNote: string }
+export interface MailResult { readonly outcome: MailOutcome | 'preview'; readonly note: string; readonly preview?: MailPreview }
 
 export async function emailTaxInvoice(
   pool: PgPool, email: EmailProvider,
@@ -26,16 +28,10 @@ export async function emailTaxInvoice(
     societyId: string; documentId: string; userId: string | null; userLabel: string; requestId: string; today: string;
     /** The office's own message, printed above the usual text (e.g. "Please ignore the earlier e-mail"). */
     topNote?: string | null;
+    /** Build the e-mail and return it, without sending or recording anything. */
+    preview?: boolean;
   },
 ): Promise<MailResult> {
-  // Held until the society's tax identity is confirmed: nothing is sent and
-  // nothing is recorded as an attempt, so the invoice stays "not sent yet".
-  if (!(await taxIdentityConfirmed(pool, input.societyId))) {
-    return {
-      outcome: 'held',
-      note: 'Not sent: tax invoice e-mails are held until the society\'s GSTIN, registration number and PAN are confirmed (Settings & GST: "Tax identity confirmed", approved by a second person).',
-    };
-  }
   // Read and render in one transaction; the send and its record are separate,
   // so a failed send can never undo an issued invoice.
   const prepared = await pool.transaction(async (tx) => {
@@ -60,11 +56,44 @@ export async function emailTaxInvoice(
       `SELECT tax_invoice_no FROM billing_documents WHERE society_id = $1 AND state = 'cancelled' AND cancelled_reason LIKE $2 LIMIT 1`,
       [input.societyId, `Re-issued as ${doc.tax_invoice_no ?? ''} %`],
     )).rows[0]?.tax_invoice_no ?? null;
-    return { doc, pdf: generated.pdf, againstPayment: (generated.payload as { payment?: unknown }).payment !== undefined, replaced };
+    // For [date] in the office's message: when the earlier invoice (the replaced one, or this one) was last e-mailed.
+    const earlier = (await tx.query<{ at: string }>(
+      `SELECT (a.at AT TIME ZONE 'Asia/Kolkata')::date::text AS at FROM audit_log a
+        WHERE a.society_id = $1 AND a.action = 'tax-invoice.email' AND a.detail->>'outcome' = 'sent'
+          AND a.detail->>'taxInvoiceNo' = $2
+        ORDER BY a.at DESC LIMIT 1`,
+      [input.societyId, replaced ?? doc.tax_invoice_no],
+    )).rows[0]?.at ?? null;
+    return { doc, pdf: generated.pdf, againstPayment: (generated.payload as { payment?: unknown }).payment !== undefined, replaced, earlier };
   });
   if (prepared === null) return { outcome: 'failed', note: 'That document is not an issued tax invoice.' };
-  const { doc, pdf, againstPayment, replaced } = prepared;
+  const { doc, pdf, againstPayment, replaced, earlier } = prepared;
   const no = doc.tax_invoice_no as string;
+  const top = fillPlaceholders(topNoteText(input.topNote), { invoiceNo: replaced ?? no, date: earlier === null ? null : dottedDate(earlier) });
+  const subject = `Tax invoice ${no} — unit ${doc.flat_no}, ${doc.period}`;
+  const body =
+    `Dear member,\n\nPlease find attached tax invoice ${no} for unit ${doc.flat_no}, ` +
+    `maintenance for ${doc.period}${againstPayment ? ', issued against your payment' : ''}.\n` +
+    (replaced === null ? '' : `This invoice replaces ${replaced}, which is cancelled (it showed an old address). The amount is unchanged; nothing more is due because of this.\n`) +
+    `Invoice value: INR ${(Number(doc.gross) / 100).toFixed(2)}.\n\n` +
+    'Kindly quote the invoice number in any correspondence.';
+  const text = composeText(top, body);
+  const html = composeHtml(body, { topNote: top });
+
+  if (input.preview === true) {
+    return {
+      outcome: 'preview', note: 'Preview only: nothing was sent.',
+      preview: { to: doc.recipients === null ? [] : recipientsOf(doc.recipients), subject, text, html, topNote: top },
+    };
+  }
+  // Held until the society's tax identity is confirmed: nothing is sent and
+  // nothing is recorded as an attempt, so the invoice stays "not sent yet".
+  if (!(await taxIdentityConfirmed(pool, input.societyId))) {
+    return {
+      outcome: 'held',
+      note: 'Not sent: tax invoice e-mails are held until the society\'s GSTIN, registration number and PAN are confirmed (Settings & GST: "Tax identity confirmed", approved by a second person).',
+    };
+  }
 
   let outcome: MailOutcome;
   let note: string;
@@ -93,14 +122,9 @@ export async function emailTaxInvoice(
       try {
         const sent = await email.send({
           to: sendTo.join(', '),
-          subject: `Tax invoice ${no} — unit ${doc.flat_no}, ${doc.period}`,
-          text:
-            (topNoteText(input.topNote) === '' ? '' : `${topNoteText(input.topNote)}\n\n`) +
-            `Dear member,\n\nPlease find attached tax invoice ${no} for unit ${doc.flat_no}, ` +
-            `maintenance for ${doc.period}${againstPayment ? ', issued against your payment' : ''}.\n` +
-            (replaced === null ? '' : `This invoice replaces ${replaced}, which is cancelled (it showed an old address). The amount is unchanged; nothing more is due because of this.\n`) +
-            `Invoice value: INR ${(Number(doc.gross) / 100).toFixed(2)}.\n\n` +
-            'Kindly quote the invoice number in any correspondence.',
+          subject,
+          text,
+          html,
           attachments: [{ filename: `${no.replace(/[^A-Za-z0-9.-]/g, '-')}.pdf`, contentType: 'application/pdf', body: pdf }],
         });
         providerId = sent.providerMessageId;
@@ -124,13 +148,10 @@ export async function emailTaxInvoice(
     await audit(tx, {
       societyId: input.societyId, actorUser: input.userId, actorLabel: input.userLabel,
       action: 'tax-invoice.email', subjectTable: 'billing_documents', subjectId: input.documentId,
-      detail: { taxInvoiceNo: no, outcome, failure, ...(topNoteText(input.topNote) === '' ? {} : { topNote: topNoteText(input.topNote) }) }, requestId: input.requestId,
+      detail: { taxInvoiceNo: no, outcome, failure, ...(top === '' ? {} : { topNote: top }) }, requestId: input.requestId,
     });
   });
   return { outcome, note };
 }
 
-/** The office's message for the top of an e-mail: one paragraph, at most 500 characters. */
-export function topNoteText(note: string | null | undefined): string {
-  return (note ?? '').replace(/\s+/g, ' ').trim().slice(0, 500);
-}
+export { topNoteText };

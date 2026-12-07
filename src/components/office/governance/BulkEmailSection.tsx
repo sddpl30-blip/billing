@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { TopNoteField } from './TopNoteField';
 import type { OfficeContext } from '../types';
 import {
   listBulkEmails, previewBulkEmail, sendBulkEmail, sendQueuedNow, type BulkAudience,
@@ -19,6 +20,7 @@ export function BulkEmailSection({ ctx }: { ctx: OfficeContext }) {
   const [flatsText, setFlatsText] = useState('');
   const [checked, setChecked] = useState<{ recipients: number; sample: string[] } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [topNote, setTopNote] = useState('');
   const [progress, setProgress] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
 
@@ -26,6 +28,7 @@ export function BulkEmailSection({ ctx }: { ctx: OfficeContext }) {
   const input = () => ({
     subject: subject.trim(), body: body.trim(), audience,
     ...(audience === 'flats' ? { flats } : {}),
+    ...(topNote.trim() === '' ? {} : { topNote: topNote.trim() }),
   });
   const valid = (): boolean => {
     if (subject.trim().length < 3) { setProblem('Write a subject of at least 3 letters.'); return false; }
@@ -60,7 +63,7 @@ export function BulkEmailSection({ ctx }: { ctx: OfficeContext }) {
       } else {
         ctx.toast(queued.note, 'info');
       }
-      setSubject(''); setBody(''); setChecked(null);
+      setSubject(''); setBody(''); setTopNote(''); setChecked(null);
       await history.refresh();
     } catch (err) {
       setProblem(refusalOf(err));
@@ -108,6 +111,13 @@ export function BulkEmailSection({ ctx }: { ctx: OfficeContext }) {
           <textarea id="bulk-body" className={`${inputClass} min-h-[160px]`} value={body} maxLength={10000}
             onChange={e => { setBody(e.target.value); setChecked(null); }} />
         </div>
+        <TopNoteField ctx={ctx} id="bulk-topnote" value={topNote} onChange={v => { setTopNote(v); setChecked(null); }}
+          preview={async () => {
+            if (!valid()) throw new Error('Write the subject and message first.');
+            const r = await previewBulkEmail(ctx.client, input());
+            setChecked(r);
+            return { to: r.sample, subject: r.email?.subject ?? subject.trim(), html: r.email?.html ?? '' };
+          }} />
         {checked !== null && (
           <p className="text-xs text-[var(--mv-ink)] bg-[var(--mv-page)] border border-[var(--mv-border)] rounded-lg p-2">
             Goes to <strong>{checked.recipients}</strong> address{checked.recipients === 1 ? '' : 'es'}
