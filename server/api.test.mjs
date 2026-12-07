@@ -5890,6 +5890,71 @@ await check('old invoices are cancelled with credit notes and issued again under
   psql(`DELETE FROM society_settings WHERE society_id = '${oFixture.societyId}' AND key = 'billing.invoicePrefix';`);
 });
 
+suite('a message at the top of the e-mail');
+
+await check('the office can put its own message above a tax invoice e-mail; without one the e-mail starts as usual', async () => {
+  const { emailTaxInvoice, topNoteText } = await import('../.server-build/server/src/taxInvoiceMail.js');
+  const { isoDateInIndia } = await import('../.server-build/src/accounting/clock.js');
+  const sent = [];
+  const fake = { name: 'fake', delivers: true, async send(m) { sent.push(m); return { provider: 'fake', providerMessageId: String(sent.length) }; } };
+  const doc = psql(`SELECT d.id FROM billing_documents d
+      JOIN flat_ownership fo ON fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL
+      JOIN owners o ON o.id = fo.owner_id
+     WHERE d.society_id = '${fixture.societyId}' AND d.state = 'tax-invoice' AND d.opening_batch_id IS NULL AND coalesce(btrim(o.email), '') <> ''
+     ORDER BY d.tax_invoice_no LIMIT 1;`).out;
+  truthy(doc !== '', 'an issued tax invoice with an owner address');
+  confirmTaxIdentity(fixture.societyId, true);
+  const pool = new PgPool(connectionFromEnv(process.env));
+  try {
+    const base = { societyId: fixture.societyId, documentId: doc, userId: null, userLabel: 'test', requestId: 'top-note', today: isoDateInIndia() };
+    equal((await emailTaxInvoice(pool, fake, { ...base, topNote: '  Please ignore the earlier e-mail.\n The address was wrong. ' })).outcome, 'sent', 'sent');
+    matches(sent[0].text, /^Please ignore the earlier e-mail\.\nThe address was wrong\.\n-{40}\n\nDear member,/, 'the message comes first, set off by a line');
+    matches(sent[0].html, /background:#fff7d6[^>]*>Please ignore the earlier e-mail\.<br>The address was wrong\.<\/div>/, 'and in the HTML it is a highlighted block at the top');
+    await emailTaxInvoice(pool, fake, base);
+    matches(sent[1].text, /^Dear member,/, 'without one, the usual opening');
+    truthy(!sent[1].html.includes('#fff7d6'), 'and no highlighted block');
+    equal(topNoteText('x'.repeat(600)).length, 500, 'at most 500 characters');
+
+    // [invoice no.] and [date]: this invoice, and the day it was last e-mailed.
+    const no = psql(`SELECT tax_invoice_no FROM billing_documents WHERE id = '${doc}';`).out;
+    const today = isoDateInIndia();
+    const dotted = `${today.slice(8, 10)}.${today.slice(5, 7)}.${today.slice(0, 4)}`;
+    await emailTaxInvoice(pool, fake, { ...base, topNote: 'Please ignore the previous e-mail sent on [date] for [invoice no.].' });
+    matches(sent[2].text, new RegExp(`^Please ignore the previous e-mail sent on ${dotted.replace(/\./g, '\\.')} for ${no.replace(/\//g, '\\/')}\\.`), 'the placeholders are filled in');
+
+    // A preview builds the e-mail, sends nothing and records nothing, even while e-mails are held.
+    const attempts = psql(`SELECT count(*) FROM dispatch_attempts WHERE document_id = '${doc}';`).out;
+    confirmTaxIdentity(fixture.societyId, false);
+    const shown = await emailTaxInvoice(pool, fake, { ...base, topNote: 'Hello', preview: true });
+    equal(shown.outcome, 'preview', 'a preview');
+    equal(sent.length, 3, 'nothing more was sent');
+    matches(shown.preview.html, /Hello<\/div>/, 'the preview carries the message');
+    truthy(shown.preview.to.length > 0, 'and says who it goes to');
+    equal(psql(`SELECT count(*) FROM dispatch_attempts WHERE document_id = '${doc}';`).out, attempts, 'and nothing was recorded');
+    const logged = psql(`SELECT detail->>'topNote' FROM audit_log WHERE action = 'tax-invoice.email' AND subject_id = '${doc}' AND detail ? 'topNote' ORDER BY at DESC LIMIT 1;`).out;
+    matches(logged, /^Please ignore the previous e-mail sent on /, 'the message sent is kept in the e-mail log');
+  } finally {
+    confirmTaxIdentity(fixture.societyId, false);
+    await pool.end();
+  }
+});
+
+await check('saved quick messages: the default until the office saves its own; notices and bulk e-mails carry the message too', async () => {
+  const first = await secretary.get('/api/email/quick-messages');
+  equal(first.status, 200, 'readable');
+  matches(first.body.messages[0], /^Please ignore the previous e-mail sent on \[date\] for \[invoice no\.\]/, 'the default message');
+  const saved = await secretary.put('/api/email/quick-messages', { messages: [...first.body.messages, '  Corrected copy. ', 'Corrected copy.'] });
+  equal(saved.status, 200, 'saved');
+  equal(saved.body.messages.length, first.body.messages.length + 1, 'trimmed, and each once');
+  equal((await secretary.get('/api/email/quick-messages')).body.messages.at(-1), 'Corrected copy.', 'read back');
+  await secretary.put('/api/email/quick-messages', { messages: first.body.messages });
+
+  const shown = await secretary.post('/api/emails/bulk', { subject: 'Water', body: 'Off on Sunday.', audience: 'owners', preview: true, topNote: 'Corrected date' });
+  equal(shown.status, 200, 'previewed');
+  matches(shown.body.email.html, /#fff7d6[^>]*>Corrected date<\/div>/, 'the bulk e-mail preview shows the highlighted message');
+  matches(shown.body.email.text, /^Corrected date\n-{40}\n\nOff on Sunday\./, 'and the plain text starts with it');
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {

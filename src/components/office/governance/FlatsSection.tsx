@@ -3,6 +3,7 @@ import {
   AREA_BASES, addFlat, editContact, listDispatches, listFlats, readBlockList, resendBill, setOwner, unblockAddress, type AreaBasis, type FlatRow, type NewFlat, type OwnerChange,
 } from '../../../api/office/governance';
 import type { OfficeContext } from '../types';
+import { TopNoteField } from './TopNoteField';
 import { FlatImportDialog, downloadFlatTemplate } from './FlatImportDialog';
 import {
   Badge, Button, Card, FormDialog, LoadState, Table, cellClass, inputClass, labelClass,
@@ -357,6 +358,7 @@ function ResendDialog({ ctx, flat, onClose }: { ctx: OfficeContext; flat: FlatRo
     [ctx, flat.id],
   );
   const [chosen, setChosen] = useState('');
+  const [topNote, setTopNote] = useState('');
   const history = useLoad(() => (chosen === '' ? Promise.resolve([]) : listDispatches(ctx.client, chosen)), [ctx, chosen]);
   const { busy, run } = useWrite(ctx, history.refresh);
   const list = docs.data ?? [];
@@ -367,7 +369,7 @@ function ResendDialog({ ctx, flat, onClose }: { ctx: OfficeContext; flat: FlatRo
       onClose={onClose}
       onSubmit={() => {
         if (chosen === '') return;
-        void run('resend', () => resendBill(ctx.client, chosen), r => (r as { note: string }).note);
+        void run('resend', () => resendBill(ctx.client, chosen, topNote), r => (r as { note: string }).note);
       }}
     >
       <LoadState loaded={docs} empty="This flat has no released bill." isEmpty={list.length === 0} />
@@ -379,6 +381,9 @@ function ResendDialog({ ctx, flat, onClose }: { ctx: OfficeContext; flat: FlatRo
             {list.map(d => <option key={d.id} value={d.id}>{d.taxInvoiceNo ?? d.proformaNo} · {d.period}</option>)}
           </select>
         </div>
+      )}
+      {list.length > 0 && (
+        <TopNoteField ctx={ctx} id="rs-topnote" value={topNote} onChange={setTopNote} />
       )}
       {chosen !== '' && (
         <div className="space-y-1">

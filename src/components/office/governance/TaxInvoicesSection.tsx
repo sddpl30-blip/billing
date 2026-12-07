@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { formatRupees } from '../../../accounting/money';
 import {
   approveTaxInvoices, generatePeriodTaxInvoices, reissuePlan, reissueSamplePdf, runReissue, listPeriodTaxInvoices, listTaxInvoiceQueue, resendTaxInvoice,
-  sendPeriodTaxInvoices, type TaxInvoiceRequest,
+  previewPeriodTaxInvoiceEmail, sendPeriodTaxInvoices, type TaxInvoiceRequest,
 } from '../../../api/office/governance';
+import { TopNoteField } from './TopNoteField';
 import type { OfficeContext } from '../types';
 import { Badge, Button, Card, LoadState, inputClass, labelClass, todayInIndia, useLoad, useWrite } from './ui';
 
@@ -15,6 +16,10 @@ const EMAIL_TAG: Record<string, { label: string; tone: 'ok' | 'warn' | 'muted'; 
   none: { label: 'Not sent yet', tone: 'muted' },
 };
 
+
+/** The default quick message, for re-issued invoices. */
+const REISSUE_NOTE = 'Please ignore the previous e-mail sent on [date] for [invoice no.]; it had a wrong address. Kindly use this corrected invoice. / ' +
+  'कृपया [date] को भेजा गया पिछला ई-मेल अनदेखा करें; उसमें पता गलत था। कृपया यह सही चालान देखें।';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const currentPeriod = (): string => {
@@ -32,6 +37,7 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
   const [period, setPeriod] = useState(currentPeriod());
   const [asked, setAsked] = useState(period);
   const [reviewing, setReviewing] = useState(false);
+  const [topNote, setTopNote] = useState('');
   const month = useLoad(() => listPeriodTaxInvoices(ctx.client, asked), [ctx, asked]);
   const { busy, run } = useWrite(ctx, month.refresh);
   const mayIssue = ctx.can('billing.convert');
@@ -56,7 +62,7 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
     void run('send', async () => {
       let attempted = 0;
       for (let round = 0; round < 20; round += 1) {
-        const r = await sendPeriodTaxInvoices(ctx.client, data.period);
+        const r = await sendPeriodTaxInvoices(ctx.client, data.period, topNote);
         attempted += r.attempted;
         if (r.remaining === 0 || r.attempted === 0) break;
       }
@@ -115,7 +121,12 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
               </Button>
             )}
             {maySend && (
-              <Button disabled={busy !== null || toSend.length === 0 || data.emailsHeld} onClick={() => setReviewing(r => !r)}>
+              <Button disabled={busy !== null || toSend.length === 0 || data.emailsHeld} onClick={() => {
+                const opening = !reviewing;
+                setReviewing(opening);
+                // Re-issued invoices (PI number ending -R1): start from the "ignore the earlier e-mail" message.
+                if (opening && topNote === '' && toSend.some(r => /-R\d+$/.test(r.proformaNo))) setTopNote(REISSUE_NOTE);
+              }}>
                 {reviewing ? 'Close the review' : `Review e-mails to send (${toSend.length})`}
               </Button>
             )}
@@ -133,6 +144,8 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
                   </li>
                 ))}
               </ul>
+              <TopNoteField ctx={ctx} id="gov-ti-topnote" value={topNote} onChange={setTopNote}
+                preview={() => previewPeriodTaxInvoiceEmail(ctx.client, data.period, topNote)} />
               <Button tone="primary" disabled={busy !== null} onClick={approveAndSend}>
                 {busy === 'send' ? 'Sending…' : `Approve and send ${toSend.length} e-mail${toSend.length === 1 ? '' : 's'}`}
               </Button>
@@ -353,7 +366,11 @@ export function TaxInvoicesSection({ ctx }: { ctx: OfficeContext }) {
         {issued && (
           <div className="flex flex-wrap gap-1">
             {mayResend && (
-              <Button disabled={busy !== null} onClick={() => void run(`resend:${r.id}`, () => resendTaxInvoice(ctx.client, r.documentId), x => (x as { note: string }).note)}
+              <Button disabled={busy !== null} onClick={() => {
+                const note = window.prompt('Message at the top of the e-mail (optional), e.g. "Please ignore the earlier e-mail":', '');
+                if (note === null) return;
+                void run(`resend:${r.id}`, () => resendTaxInvoice(ctx.client, r.documentId, note), x => (x as { note: string }).note);
+              }}
                 aria-label={`Resend ${r.taxInvoiceNo ?? 'tax invoice'}`}>Resend</Button>
             )}
             <Button onClick={() => void download(r.documentId)} aria-label={`Download PDF of ${r.taxInvoiceNo ?? 'tax invoice'}`}>Print / Download PDF</Button>

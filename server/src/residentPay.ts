@@ -21,6 +21,7 @@ import { A, accountBalance, outstandingDocuments } from './posting';
 import { allocateNumber } from './series';
 import { BUILTIN_UPI_ID, builtinQrApplies } from './builtinQr';
 import { migrationApplied } from './billing';
+import { composeHtml } from './emailCompose';
 
 export const PAYMENT_REPORT_MARK = '[Payment reported]';
 
@@ -191,14 +192,8 @@ export function payLink(origin: string, documentId: string): string {
   return `${origin.replace(/\/$/, '')}/?pay=${encodeURIComponent(documentId)}`;
 }
 
-const escapeHtml = (text: string): string =>
-  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-/** A plain e-mail body as HTML, with a large "Pay online" button above it. */
-export function htmlWithPayButton(text: string, link: string): string {
-  const paragraphs = escapeHtml(text).split(/\n{2,}/).map(p => `<p style="margin:0 0 12px">${p.replace(/\n/g, '<br>')}</p>`).join('');
-  return '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#1f2a24;max-width:560px">' +
-    `<p style="margin:0 0 18px"><a href="${escapeHtml(link)}" style="display:inline-block;background:#0b3d2e;color:#ffffff;` +
-    'text-decoration:none;font-weight:bold;padding:14px 28px;border-radius:10px;font-size:16px">Pay online</a></p>' +
-    paragraphs + '</div>';
+/** A plain e-mail body as HTML, with a large "Pay online" button above it (and the office's message, if any). */
+export function htmlWithPayButton(text: string, link: string, topNote = ''): string {
+  return composeHtml(text, { payLink: link, topNote });
 }

@@ -39,10 +39,11 @@ import {
 } from './posting';
 import { formatRupees, percentOf } from '../../src/accounting/money';
 import { ownerMailSql, recipientsOf } from './contactEmails';
-import { emailTaxInvoice } from './taxInvoiceMail';
+import { emailTaxInvoice, topNoteText } from './taxInvoiceMail';
 import { issueForPeriod, issueTaxInvoice } from './taxInvoiceIssue';
 import { reissueCandidates, reissueMapping, reissueOne, reissueSample } from './reissue';
-import { htmlWithPayButton, payLink } from './residentPay';
+import { payLink } from './residentPay';
+import { DEFAULT_QUICK_MESSAGES, composeHtml, composeText } from './emailCompose';
 import { alignDueDatesOnRelease, listDocuments, migrationApplied, runBilling } from './billing';
 import { cancellationCreditNote, generateDocument } from './documents';
 import { allocateNumber, lockFlatBalance } from './series';
@@ -52,7 +53,7 @@ import {
   ageing, balanceSheet, collectionSummary, gstSummary, incomeAndExpenditure, memberStatement,
   tdsSummary, trialBalance,
 } from './reports';
-import { conversionMode, gstTreatment, invoicePrefix, readSettings, taxIdentityConfirmed, writeSetting } from './settings';
+import { SETTING_KEYS, conversionMode, gstTreatment, invoicePrefix, quickMessages, readSettings, taxIdentityConfirmed, writeSetting } from './settings';
 import { BULK_PAYMENTS_MAX_BYTES, checkBulkPayments } from './bulkPayments';
 
 export interface RouteDependencies {
@@ -921,6 +922,8 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     const principal = need(ctx, 'billing.release');
     const input = ctx.body(v.object({
       channel: v.enumOf(['email', 'in-app'] as const),
+      /** The office's message for the top of the e-mail, e.g. "Please ignore the earlier e-mail". */
+      note: v.text({ max: 500 }).optional(),
     }));
 
     const result = await pool.transaction(async (tx) => {
@@ -979,7 +982,8 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
             });
             const dueText = doc.due_on;
             const link = payLink(deps.config.allowedOrigin, ctx.params.id);
-            const text =
+            const top = topNoteText(input.note);
+            const body =
               `Dear member,\n\nPlease find attached proforma invoice ${doc.proforma_no} for unit ` +
               `${doc.flat_no}, maintenance for ${doc.period}.\n` +
               `Amount: INR ${(Number(doc.gross) / 100).toFixed(2)} (plus any previous outstanding shown on the invoice).\n` +
@@ -990,8 +994,8 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
             const sent = await deps.email.send({
               to: doc.owner_email,
               subject: `Proforma invoice ${doc.proforma_no} — unit ${doc.flat_no}, ${doc.period}`,
-              text,
-              html: htmlWithPayButton(text, link),
+              text: composeText(top, body),
+              html: composeHtml(body, { topNote: top, payLink: link }),
               attachments: [{
                 filename: `${doc.proforma_no.replace(/[^A-Za-z0-9.-]/g, '-')}.pdf`,
                 contentType: 'application/pdf',
@@ -1024,7 +1028,11 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         action: 'billing.release',
         subjectTable: 'billing_documents',
         subjectId: ctx.params.id,
-        detail: { channel, delivered, failure, ...(aligned === null ? {} : { dueOn: aligned.dueOn, openingDueMoved: aligned.openingMoved }) },
+        detail: {
+          channel, delivered, failure, ...(aligned === null ? {} : { dueOn: aligned.dueOn, openingDueMoved: aligned.openingMoved }),
+          // The office's message on the e-mail, kept with the log.
+          ...(channel === 'email' && topNoteText(input.note) !== '' ? { topNote: topNoteText(input.note) } : {}),
+        },
         requestId: ctx.requestId,
       });
 
@@ -1251,7 +1259,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
   const sendPeriodTaxInvoices = route('POST', '/api/billing/periods/:period/send-tax-invoices', async (ctx) => {
     const principal = who(ctx);
     if (!hasPermission(principal, 'billing.release') && !hasPermission(principal, 'billing.convert')) requirePermission(principal, 'billing.release');
-    const input = ctx.body(v.object({ limit: v.int({ min: 1, max: 40 }).optional() }));
+    const input = ctx.body(v.object({ limit: v.int({ min: 1, max: 40 }).optional(), note: v.text({ max: 500 }).optional() }));
     const period = periodOf(ctx.params.period);
     // Only invoices that have not gone out. One that failed or was blocked is
     // tried again on the next press (after the address is fixed or unblocked);
@@ -1275,7 +1283,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     for (const row of batch) {
       const mailed = await emailTaxInvoice(pool, deps.email, {
         societyId: principal.societyId, documentId: row.id, userId: principal.userId,
-        userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(),
+        userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(), topNote: input.note ?? null,
       });
       results.push({ documentId: row.id, outcome: mailed.outcome, note: mailed.note });
     }
@@ -1384,13 +1392,65 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     return ok({ period, mapping });
   });
 
+  /**
+   * What the next tax invoice e-mail of the month will look like, with the
+   * office's message filled in. Sends nothing and records nothing.
+   */
+  const previewPeriodTaxInvoiceEmail = route('POST', '/api/billing/periods/:period/send-tax-invoices/preview', async (ctx) => {
+    const principal = who(ctx);
+    if (!hasPermission(principal, 'billing.release') && !hasPermission(principal, 'billing.convert')) requirePermission(principal, 'billing.release');
+    const input = ctx.body(v.object({ note: v.text({ max: 500 }).optional() }));
+    const period = periodOf(ctx.params.period);
+    // The first one the Send button would pick, else any issued one of the month.
+    const first = await pool.query<{ id: string }>(
+      `SELECT d.id FROM billing_documents d JOIN flats f ON f.id = d.flat_id
+        WHERE d.society_id = $1 AND d.period = $2 AND d.state = 'tax-invoice' AND d.opening_batch_id IS NULL
+        ORDER BY (EXISTS (SELECT 1 FROM audit_log a WHERE a.society_id = d.society_id AND a.subject_id = d.id::text
+                           AND a.action = 'tax-invoice.email' AND a.detail->>'outcome' IN ('sent', 'in-app'))), f.flat_no
+        LIMIT 1`,
+      [principal.societyId, period],
+    );
+    const row = first.rows[0];
+    if (row === undefined) throw conflict('No issued tax invoice for this month to preview.');
+    const mailed = await emailTaxInvoice(pool, deps.email, {
+      societyId: principal.societyId, documentId: row.id, userId: principal.userId,
+      userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(), topNote: input.note ?? null, preview: true,
+    });
+    return ok({ documentId: row.id, ...mailed.preview });
+  });
+
+  /** The office's saved messages for the top of an e-mail. */
+  const canWriteMail = (principal: Principal): boolean =>
+    ['billing.release', 'billing.convert', 'notice.send'].some(p => hasPermission(principal, p as Parameters<typeof hasPermission>[1]));
+  const listQuickMessages = route('GET', '/api/email/quick-messages', async (ctx) => {
+    const principal = who(ctx);
+    if (!canWriteMail(principal)) requirePermission(principal, 'notice.send');
+    return ok({ messages: await quickMessages(pool, principal.societyId, DEFAULT_QUICK_MESSAGES) });
+  });
+  const saveQuickMessages = route('PUT', '/api/email/quick-messages', async (ctx) => {
+    const principal = who(ctx);
+    if (!canWriteMail(principal)) requirePermission(principal, 'notice.send');
+    const input = ctx.body(v.object({ messages: v.array(v.text({ max: 500 }), { min: 0, max: 20 }) }));
+    const messages = [...new Set(input.messages.map(m => topNoteText(m)).filter(m => m !== ''))];
+    await pool.transaction(async (tx) => {
+      await writeSetting(tx, { societyId: principal.societyId, key: SETTING_KEYS.QUICK_MESSAGES, value: messages, requestedBy: principal.userId });
+      await audit(tx, {
+        societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+        action: 'settings.manage', subjectTable: 'society_settings', subjectId: SETTING_KEYS.QUICK_MESSAGES,
+        detail: { value: messages }, requestId: ctx.requestId,
+      });
+    });
+    return ok({ messages });
+  });
+
   /** Sends an issued tax invoice again (after an address was corrected or unblocked). */
   const resendTaxInvoice = route('POST', '/api/billing/documents/:id/resend-tax-invoice', async (ctx) => {
     const principal = who(ctx);
     if (!hasPermission(principal, 'billing.release') && !hasPermission(principal, 'billing.convert')) requirePermission(principal, 'billing.release');
+    const input = ctx.body(v.object({ note: v.text({ max: 500 }).optional() }));
     const mailed = await emailTaxInvoice(pool, deps.email, {
       societyId: principal.societyId, documentId: ctx.params.id, userId: principal.userId,
-      userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(),
+      userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(), topNote: input.note ?? null,
     });
     return ok({ email: mailed.outcome, note: mailed.note });
   });
@@ -3360,7 +3420,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     getSettings, putSetting, approveSetting,
     listRates, addRate, approveRate,
     billingRun, listBillingDocuments, approveDocument, releaseDocument, convertDocument,
-    taxInvoiceQueue, approveTaxInvoices, resendTaxInvoice,
+    taxInvoiceQueue, approveTaxInvoices, resendTaxInvoice, previewPeriodTaxInvoiceEmail, listQuickMessages, saveQuickMessages,
     periodTaxInvoices, generatePeriodTaxInvoices, sendPeriodTaxInvoices,
     reissuePlan, reissueSamplePdf, reissueRun, reissueMap,
     cancelDocument, cancelUnsentPeriod,

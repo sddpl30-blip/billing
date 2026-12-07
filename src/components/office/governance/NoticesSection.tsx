@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { OfficeContext } from '../types';
+import { TopNoteField } from './TopNoteField';
 import { listNotices } from '../../NoticeBoard';
 import { sendQueuedNow } from '../../../api/office/governance';
 import { Button, Card, LoadState, inputClass, labelClass, refusalOf, useLoad } from './ui';
@@ -14,6 +15,7 @@ export function NoticesSection({ ctx }: { ctx: OfficeContext }) {
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [email, setEmail] = useState(true);
+  const [topNote, setTopNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -26,9 +28,9 @@ export function NoticesSection({ ctx }: { ctx: OfficeContext }) {
     setBusy(true);
     try {
       const r = await ctx.client.post<{ note: string; emailsQueued: number; emailDelivers: boolean }>(
-        '/api/notices', { title: title.trim(), body: body.trim(), email },
+        '/api/notices', { title: title.trim(), body: body.trim(), email, ...(email && topNote.trim() !== '' ? { topNote: topNote.trim() } : {}) },
       );
-      setTitle(''); setBody('');
+      setTitle(''); setBody(''); setTopNote('');
       await loaded.refresh();
       if (r.emailsQueued > 0 && r.emailDelivers) {
         // Sent now, in batches, rather than left for the next morning's run.
@@ -71,6 +73,7 @@ export function NoticesSection({ ctx }: { ctx: OfficeContext }) {
             className="w-4 h-4 accent-[var(--mv-accent)]" />
           <label htmlFor="notice-email" className="text-sm text-[var(--mv-ink)]">Also e-mail it to every owner</label>
         </div>
+        {email && <TopNoteField ctx={ctx} id="notice-topnote" value={topNote} onChange={setTopNote} />}
         {problem !== null && <p role="alert" className="text-xs text-red-700">{problem}</p>}
         <Button tone="primary" type="submit" disabled={busy}>{progress ?? (busy ? 'Publishing…' : 'Publish notice')}</Button>
       </form>

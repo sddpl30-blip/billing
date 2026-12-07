@@ -15,6 +15,7 @@
  * committee has to be able to see.
  */
 
+import { composeHtml, composeText, topNoteText } from './emailCompose';
 import { payLink } from './residentPay';
 import type { PgPool, Queryable } from './pg';
 import type { Logger } from './logger';
@@ -211,8 +212,11 @@ const notificationDispatch: Handler = async (job, ctx) => {
   let attached = 0;
   for (const notification of queued.rows) {
     const payload = JSON.parse(notification.payload) as {
-      text?: unknown; documentId?: unknown; reference?: unknown; kind?: unknown;
+      text?: unknown; documentId?: unknown; reference?: unknown; kind?: unknown; topNote?: unknown;
     };
+    const bodyText = typeof payload.text === 'string' ? payload.text : JSON.stringify(payload);
+    // The office's own message, if one was written: highlighted at the top.
+    const top = topNoteText(typeof payload.topNote === 'string' ? payload.topNote : '');
     try {
       // The document itself, attached. Generated from the stored render
       // payload where one exists, so what the member receives is the same
@@ -251,7 +255,8 @@ const notificationDispatch: Handler = async (job, ctx) => {
       const delivery = await ctx.email.send({
         to: notification.to_address,
         subject: notification.subject ?? 'A message from your association',
-        text: typeof payload.text === 'string' ? payload.text : JSON.stringify(payload),
+        text: composeText(top, bodyText),
+        ...(top === '' ? {} : { html: composeHtml(bodyText, { topNote: top }) }),
         ...(attachments.length > 0 ? { attachments } : {}),
       });
       await ctx.pool.query(
