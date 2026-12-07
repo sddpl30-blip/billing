@@ -1293,7 +1293,9 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
   // --- re-issuing a month's tax invoices under new numbers ---------------------
 
   const needReissue = (ctx: RequestContext): Principal => {
-    const principal = need(ctx, 'billing.cancel');
+    const principal = who(ctx);
+    if (hasPermission(principal, 'billing.reissue')) return principal;
+    requirePermission(principal, 'billing.cancel');
     requirePermission(principal, 'billing.convert');
     return principal;
   };

@@ -30,6 +30,8 @@ export type Permission =
   | 'billing.release'
   | 'billing.convert'
   | 'billing.cancel'
+  // Re-issue a month's tax invoices (cancel with credit note, issue again, same amounts).
+  | 'billing.reissue'
   | 'rate.approve'
   // Money in
   | 'payment.record'
@@ -109,6 +111,7 @@ const GRANTS: Record<Role, readonly Permission[]> = {
     'billing.release',
     'billing.convert',
     'billing.cancel',
+    'billing.reissue',
     'rate.approve',
     'payment.reverse',
     'payment.request',
@@ -131,6 +134,9 @@ const GRANTS: Record<Role, readonly Permission[]> = {
     'report.read',
     'ledger.read',
     'billing.release',
+    // The committee asked for the secretary to run the re-issue too (Oct 2026
+    // address correction); every run is in the audit trail under their name.
+    'billing.reissue',
     'payment.request',
     'period.reopen',
     'ticket.read.any',

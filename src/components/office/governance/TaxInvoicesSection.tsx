@@ -203,7 +203,7 @@ function ReissuePanel({ ctx }: { ctx: OfficeContext }) {
   const { busy, run } = useWrite(ctx, plan.refresh);
   const data = plan.data ?? undefined;
   const money = (paise: number): string => formatRupees(paise, { paise: true });
-  if (!(ctx.can('billing.cancel') && ctx.can('billing.convert'))) return null;
+  if (!(ctx.can('billing.reissue') || (ctx.can('billing.cancel') && ctx.can('billing.convert')))) return null;
 
   const sample = async (): Promise<void> => {
     if (data === undefined || data === null) return;

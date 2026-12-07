@@ -5845,6 +5845,7 @@ await check('old invoices are cancelled with credit notes and issued again under
   const docsBefore = oCount(`SELECT count(*) FROM billing_documents WHERE society_id = '${oFixture.societyId}';`);
 
   equal((await oManager.get('/api/billing/periods/May%202026/reissue')).status, 403, 'not for the manager');
+  equal((await oSecretary.get('/api/billing/periods/May%202026/reissue')).status, 200, 'the secretary may re-issue too');
   const plan = (await oTreasurer.get('/api/billing/periods/May%202026/reissue')).body;
   equal(plan.counts.ready, 2, 'dry run: two to re-issue');
   equal(plan.counts.paidOrPartlyPaid, 1, 'one of them paid');
