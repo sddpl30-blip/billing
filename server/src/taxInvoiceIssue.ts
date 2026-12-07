@@ -63,6 +63,8 @@ export interface PeriodIssueResult {
   readonly issued: number;
   readonly failed: number;
   readonly alreadyIssued: number;
+  /** Left for the next press because the time budget ran out. */
+  readonly remaining: number;
   readonly results: ReadonlyArray<
     { flatNo: string; ok: true; taxInvoiceNo: string } | { flatNo: string; ok: false; error: string }
   >;
@@ -75,7 +77,11 @@ export interface PeriodIssueResult {
  */
 export async function issueForPeriod(
   pool: PgPool,
-  input: { societyId: string; period: string; on: string; postedBy: string | null; postedByLabel: string; requestId: string },
+  input: {
+    societyId: string; period: string; on: string; postedBy: string | null; postedByLabel: string; requestId: string;
+    /** Stop starting new ones after this moment (Date.now() ms), so one request never outlives the platform's limit. */
+    deadline?: number;
+  },
 ): Promise<PeriodIssueResult> {
   const docs = await pool.query<{ id: string; flat_no: string; state: string }>(
     `SELECT d.id, f.flat_no, d.state
@@ -89,8 +95,10 @@ export async function issueForPeriod(
   );
   const results: Array<{ flatNo: string; ok: true; taxInvoiceNo: string } | { flatNo: string; ok: false; error: string }> = [];
   let alreadyIssued = 0;
+  let remaining = 0;
   for (const doc of docs.rows) {
     if (doc.state === 'tax-invoice') { alreadyIssued += 1; continue; }
+    if (input.deadline !== undefined && Date.now() > input.deadline) { remaining += 1; continue; }
     try {
       const done = await issueTaxInvoice(pool, {
         societyId: input.societyId, documentId: doc.id, on: input.on, because: 'manual',
@@ -102,5 +110,5 @@ export async function issueForPeriod(
     }
   }
   const issued = results.filter(r => r.ok).length;
-  return { issued, failed: results.length - issued, alreadyIssued, results };
+  return { issued, failed: results.length - issued, alreadyIssued, remaining, results };
 }

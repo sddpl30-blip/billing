@@ -26,6 +26,23 @@ export function fillPlaceholders(note: string, values: { date?: string | null; i
   return out;
 }
 
+/**
+ * The message as it goes out: placeholders filled where known, and where not,
+ * the phrase around them dropped, so no e-mail ever shows "[date]".
+ */
+export function finalNote(note: string | null | undefined, values: { date?: string | null; invoiceNo?: string | null } = {}): string {
+  let out = fillPlaceholders(topNoteText(note), values);
+  out = out
+    .replace(/\s+on\s+\[date\]/gi, '')
+    .replace(/\[date\]\s*को\s*/g, '')
+    .replace(/\s+for\s+\[invoice\s*no\.?\]/gi, '')
+    .replace(/\[invoice\s*no\.?\]\s*(के लिए\s*)?/g, '')
+    .replace(/\[date\]/gi, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/ +([;,.।])/g, '$1');
+  return out.trim();
+}
+
 /** The plain text: the message, a line, then the usual body. */
 export function composeText(topNote: string, body: string): string {
   return topNote === '' ? body : `${topNote}\n${'-'.repeat(40)}\n\n${body}`;

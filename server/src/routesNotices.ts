@@ -13,7 +13,7 @@
  * by a real provider's answer.
  */
 
-import { composeHtml, composeText, topNoteText } from './emailCompose';
+import { composeHtml, composeText, finalNote } from './emailCompose';
 import { randomUUID } from 'node:crypto';
 import type { PgPool, Queryable } from './pg';
 import type { EmailProvider } from './providers/email';
@@ -48,7 +48,7 @@ export function createNoticeRoutes(deps: NoticeDependencies): RouteDefinition[] 
       /** The office's message, highlighted at the top of the e-mail. */
       topNote: v.text({ max: 500 }).optional(),
     }));
-    const top = topNoteText(input.topNote);
+    const top = finalNote(input.topNote);
     const title = input.title.trim();
     const body = input.body.trim();
     const noticeId = randomUUID();
@@ -152,7 +152,7 @@ export function createNoticeRoutes(deps: NoticeDependencies): RouteDefinition[] 
       /** The office's message, highlighted at the top of the e-mail. */
       topNote: v.text({ max: 500 }).optional(),
     }));
-    const top = topNoteText(input.topNote);
+    const top = finalNote(input.topNote);
     if (input.audience === 'flats' && (input.flats === undefined || input.flats.length === 0)) {
       throw badRequest('Name at least one flat.');
     }
