@@ -23,10 +23,11 @@ import { MyPasswordSection } from './governance/MyPasswordSection';
 import { NoticesSection } from './governance/NoticesSection';
 import { ReceiptsSection } from './governance/ReceiptsSection';
 import { TaxInvoicesSection } from './governance/TaxInvoicesSection';
+import { ThisMonthSection } from './governance/ThisMonthSection';
 import { BulkEmailSection } from './governance/BulkEmailSection';
 import { DemoReminder, DemoResidentSection } from './governance/DemoResidentSection';
 
-type TabKey = 'rates' | 'settings' | 'periods' | 'corrections' | 'receipts' | 'taxinv' | 'maillog' | 'users' | 'flats' | 'opening' | 'profile' | 'helpdesk' | 'notices' | 'email' | 'demo' | 'password';
+type TabKey = 'month' | 'rates' | 'settings' | 'periods' | 'corrections' | 'receipts' | 'taxinv' | 'maillog' | 'users' | 'flats' | 'opening' | 'profile' | 'helpdesk' | 'notices' | 'email' | 'demo' | 'password';
 
 interface Tab {
   readonly key: TabKey;
@@ -36,6 +37,7 @@ interface Tab {
 }
 
 const TABS: readonly Tab[] = [
+  { key: 'month', label: 'This month', anyOf: ['billing.release', 'billing.approve', 'billing.convert', 'settings.manage'] },
   { key: 'rates', label: 'Rates', anyOf: ['settings.manage', 'rate.approve'] },
   { key: 'settings', label: 'Settings & GST', anyOf: ['settings.manage', 'rate.approve'] },
   { key: 'periods', label: 'Periods', anyOf: ['period.close', 'period.reopen'] },
@@ -91,6 +93,7 @@ export default function GovernancePanel({ ctx }: { ctx: OfficeContext }) {
         {current.key === 'periods' && <PeriodsSection ctx={ctx} />}
         {current.key === 'corrections' && <CorrectionsSection ctx={ctx} />}
         {current.key === 'receipts' && <ReceiptsSection ctx={ctx} />}
+        {current.key === 'month' && <ThisMonthSection ctx={ctx} />}
         {current.key === 'taxinv' && <TaxInvoicesSection ctx={ctx} />}
         {current.key === 'maillog' && <MailLogSection ctx={ctx} />}
         {current.key === 'users' && <UsersSection ctx={ctx} />}

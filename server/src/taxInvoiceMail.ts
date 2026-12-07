@@ -13,7 +13,7 @@ import { audit } from './audit';
 import { ownerMailSql, recipientsOf } from './contactEmails';
 import { generateDocument } from './documents';
 import { taxIdentityConfirmed } from './settings';
-import { composeHtml, composeText, dottedDate, fillPlaceholders, topNoteText } from './emailCompose';
+import { composeHtml, composeText, dottedDate, finalNote, topNoteText } from './emailCompose';
 import type { PgPool } from './pg';
 import type { EmailProvider } from './providers/email';
 
@@ -69,7 +69,7 @@ export async function emailTaxInvoice(
   if (prepared === null) return { outcome: 'failed', note: 'That document is not an issued tax invoice.' };
   const { doc, pdf, againstPayment, replaced, earlier } = prepared;
   const no = doc.tax_invoice_no as string;
-  const top = fillPlaceholders(topNoteText(input.topNote), { invoiceNo: replaced ?? no, date: earlier === null ? null : dottedDate(earlier) });
+  const top = finalNote(input.topNote, { invoiceNo: replaced ?? no, date: earlier === null ? null : dottedDate(earlier) });
   const subject = `Tax invoice ${no} — unit ${doc.flat_no}, ${doc.period}`;
   const body =
     `Dear member,\n\nPlease find attached tax invoice ${no} for unit ${doc.flat_no}, ` +

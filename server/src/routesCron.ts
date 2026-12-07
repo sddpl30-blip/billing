@@ -29,6 +29,7 @@
  * the absence of any cookie handling are what keep it from being a hole.
  */
 
+import { advanceCycle, sendCycleReminder, type CycleResult } from './monthlyCycle';
 import { sendDueReminders } from './reminders';
 import { timingSafeEqual } from 'node:crypto';
 import { route, type RouteDefinition } from './http';
@@ -161,7 +162,33 @@ export function createCronRoutes(deps: CronDependencies): RouteDefinition[] {
     // Named after the invocation, so `locked_by` in the job table says which
     // run held a job rather than just "worker".
     const worker = `cron:${ctx.requestId}`;
+    const began = Date.now();
     const result = await runPasses(worker);
+
+    // The monthly cycle, for every society that switched it on, then the
+    // treasurer's and secretary's daily to-do e-mail.
+    const cycles: Array<{ societyId: string; result?: CycleResult; reminder?: boolean; error?: string }> = [];
+    const onFor = await pool.query<{ society_id: string }>(
+      `SELECT society_id FROM society_settings WHERE key = 'billing.autoCycle' AND value->>'on' = 'true'`,
+    );
+    for (const row of onFor.rows) {
+      try {
+        const today = isoDateInIndia();
+        const result = await advanceCycle({ pool, email, log }, row.society_id, {
+          today, deadline: Math.max(Date.now() + 5_000, began + budgetMs * 0.8), requestId: ctx.requestId, actorLabel: 'scheduler',
+        });
+        const extra = [
+          ...(result.drafted.note === null ? [] : [result.drafted.note]),
+          ...(result.drafted.created > 0 ? [`${result.drafted.created} bill(s) for ${result.period} were drafted this morning.`] : []),
+          ...(result.notConverted.length > 0 ? [`${result.notConverted.length} bill(s) could not become tax invoices: ${result.notConverted[0].why}`] : []),
+        ];
+        const reminder = await sendCycleReminder({ pool, email }, row.society_id, { today, origin: config.allowedOrigin, extra });
+        cycles.push({ societyId: row.society_id, result, reminder: reminder.sent });
+      } catch (err) {
+        ctx.log.error('monthly cycle failed', { societyId: row.society_id, error: err instanceof Error ? err.message : String(err) });
+        cycles.push({ societyId: row.society_id, error: err instanceof Error ? err.message : 'failed' });
+      }
+    }
 
     // E-mail queued from the screens (notices, welcome messages) that their
     // own send did not finish: swept here, in batches, while time remains.
@@ -210,6 +237,7 @@ export function createCronRoutes(deps: CronDependencies): RouteDefinition[] {
         stoppedBecause: result.stoppedBecause,
         emailsSent,
         reminders,
+        cycles,
         budgetMs,
       },
     };

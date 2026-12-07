@@ -111,7 +111,16 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
               <Button tone="primary" disabled={busy !== null || data.counts.waiting === 0}
                 onClick={() => {
                   if (!window.confirm(`Issue ${data.counts.waiting} tax invoice${data.counts.waiting === 1 ? '' : 's'} for ${data.period}? They are numbered and posted to the books, cannot be edited afterwards, and are NOT e-mailed by this step.`)) return;
-                  void run('generate', () => generatePeriodTaxInvoices(ctx.client, data.period), x => {
+                  void run('generate', async () => {
+                    // In batches: each call stops well inside the time limit and says how many are left.
+                    let issued = 0; let failed = 0; let alreadyIssued = 0; const results: Array<{ ok: boolean; error?: string }> = [];
+                    for (let round = 0; round < 40; round += 1) {
+                      const r = await generatePeriodTaxInvoices(ctx.client, data.period);
+                      issued += r.issued; failed += r.failed; if (round === 0) alreadyIssued = r.alreadyIssued; results.push(...r.results);
+                      if ((r.remaining ?? 0) === 0 || r.issued + r.failed === 0) break;
+                    }
+                    return { issued, failed, alreadyIssued, results };
+                  }, x => {
                     const r = x as { issued: number; failed: number; alreadyIssued: number; results: Array<{ ok: boolean; error?: string }> };
                     return `${r.issued} tax invoice${r.issued === 1 ? '' : 's'} issued (${r.alreadyIssued} were already issued)` +
                       (r.failed > 0 ? `; ${r.failed} not issued: ${r.results.find(y => !y.ok)?.error ?? 'refused'}` : '.');
