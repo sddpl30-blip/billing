@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { formatRupees } from '../../../accounting/money';
 import {
-  approveTaxInvoices, generatePeriodTaxInvoices, listPeriodTaxInvoices, listTaxInvoiceQueue, resendTaxInvoice,
+  approveTaxInvoices, generatePeriodTaxInvoices, reissuePlan, reissueSamplePdf, runReissue, listPeriodTaxInvoices, listTaxInvoiceQueue, resendTaxInvoice,
   sendPeriodTaxInvoices, type TaxInvoiceRequest,
 } from '../../../api/office/governance';
 import type { OfficeContext } from '../types';
@@ -177,6 +177,109 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
 }
 
 /**
+ * Re-issuing a month's tax invoices that went out with a wrong detail: each
+ * old invoice is cancelled with a credit note and the same bill issued again
+ * under a new number, payments carried over. A dry run first (counts and a
+ * sample PDF that is not kept); nothing is e-mailed here.
+ */
+function ReissuePanel({ ctx }: { ctx: OfficeContext }) {
+  const [period, setPeriod] = useState('Oct 2026');
+  const [asked, setAsked] = useState<string | null>(null);
+  const [reason, setReason] = useState('The association\'s address on the invoice was wrong');
+  const plan = useLoad(() => (asked === null ? Promise.resolve(null) : reissuePlan(ctx.client, asked)), [ctx, asked]);
+  const { busy, run } = useWrite(ctx, plan.refresh);
+  const data = plan.data ?? undefined;
+  const money = (paise: number): string => formatRupees(paise, { paise: true });
+  if (!(ctx.can('billing.cancel') && ctx.can('billing.convert'))) return null;
+
+  const sample = async (): Promise<void> => {
+    if (data === undefined || data === null) return;
+    try {
+      const blob = await reissueSamplePdf(ctx.client, data.period);
+      window.open(URL.createObjectURL(blob), '_blank', 'noopener');
+    } catch (err) {
+      ctx.toast(err instanceof Error ? err.message : 'The sample could not be made.', 'error');
+    }
+  };
+
+  const reissueAll = (): void => {
+    if (data === undefined || data === null) return;
+    if (!window.confirm(`Cancel ${data.counts.ready} tax invoices of ${data.period} with credit notes and issue them again under new numbers (${data.newSeries})? Payments move to the new invoices. Nothing is e-mailed. This cannot be undone.`)) return;
+    void run('reissue', async () => {
+      let reissued = 0; let failed = 0; let firstError: string | undefined;
+      for (let round = 0; round < 20; round += 1) {
+        const r = await runReissue(ctx.client, data.period, reason.trim());
+        reissued += r.reissued; failed += r.failed;
+        firstError ??= r.results.find(x => !x.ok)?.error;
+        if (r.remaining === 0 || r.reissued === 0) break;
+      }
+      return { reissued, failed, firstError };
+    }, x => {
+      const r = x as { reissued: number; failed: number; firstError?: string };
+      return `${r.reissued} re-issued` + (r.failed > 0 ? `; ${r.failed} not: ${r.firstError ?? 'refused'}` : '.');
+    });
+  };
+
+  return (
+    <Card title="Re-issue a month's tax invoices">
+      <p className="text-xs text-[var(--mv-muted)] leading-relaxed">
+        For invoices that went out with a wrong detail (such as the association's address). Each old invoice is cancelled with
+        a credit note and the same bill is issued again under a new number, with the society profile as it is now. Money
+        already paid moves to the new invoice. Same amounts. Nothing is e-mailed here: send the new invoices from the panel
+        above when you are ready. Look at the dry run and the sample first.
+      </p>
+      <form className="flex flex-wrap items-end gap-2" onSubmit={e => { e.preventDefault(); setAsked(period.trim()); }}>
+        <div>
+          <label htmlFor="gov-reissue-period" className={labelClass}>Month</label>
+          <input id="gov-reissue-period" className={inputClass} value={period} onChange={e => setPeriod(e.target.value)} />
+        </div>
+        <Button type="submit">Dry run</Button>
+      </form>
+      <LoadState loaded={plan} empty="" isEmpty={false} />
+      {data !== undefined && data !== null && (
+        <div className="space-y-2 text-sm">
+          <p>
+            <strong>{data.period}</strong>: {data.counts.found} old invoices found · <strong>{data.counts.ready} ready to re-issue</strong>{' '}
+            ({money(data.totals.grossPaise)}) · {data.counts.paidOrPartlyPaid} paid or part-paid ({money(data.totals.movedToAdvancePaise)} carried over) ·{' '}
+            {data.counts.leftAlone} left alone · new numbers from {data.newSeries}
+          </p>
+          {data.leftAlone.length > 0 && (
+            <ul className="text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded-xl p-2">
+              {data.leftAlone.map(l => <li key={l.taxInvoiceNo}><strong>{l.flatNo}</strong> {l.taxInvoiceNo}: {l.why}</li>)}
+            </ul>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <Button disabled={busy !== null || data.counts.ready === 0} onClick={() => void sample()}>Sample PDF (not kept)</Button>
+          </div>
+          <div>
+            <label htmlFor="gov-reissue-reason" className={labelClass}>Reason (printed on the cancellation)</label>
+            <input id="gov-reissue-reason" className={inputClass} value={reason} maxLength={300} onChange={e => setReason(e.target.value)} />
+          </div>
+          <Button tone="primary" disabled={busy !== null || data.counts.ready === 0 || reason.trim() === ''} onClick={reissueAll}>
+            {busy === 'reissue' ? 'Re-issuing…' : `Re-issue ${data.counts.ready} invoices`}
+          </Button>
+          {data.done.length > 0 && (
+            <div>
+              <p className="text-xs font-bold mt-2">Old and new numbers ({data.done.length})</p>
+              <a className="text-xs underline" href={`/api/billing/periods/${encodeURIComponent(data.period)}/reissue/mapping?format=csv`}>Download as CSV</a>
+              <ul className="text-xs divide-y divide-[var(--mv-border)] max-h-64 overflow-y-auto">
+                {data.done.map(m => (
+                  <li key={m.oldNo} className="py-1 flex flex-wrap gap-x-3">
+                    <strong>{m.flatNo}</strong><span className="font-mono">{m.oldNo}</span><span>→</span>
+                    <span className="font-mono">{m.newNo}</span><span className="text-[var(--mv-muted)]">credit note {m.creditNoteNo ?? '-'}</span>
+                    <span>{money(m.grossPaise)}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/**
  * Tax invoices waiting for the treasurer. In "approval" mode (Settings) a
  * payment leaves the proforma here instead of issuing the invoice. Approving
  * (one or many) numbers and posts the tax invoice, builds its PDF and e-mails
@@ -263,6 +366,7 @@ export function TaxInvoicesSection({ ctx }: { ctx: OfficeContext }) {
   return (
     <>
     <PeriodTaxInvoices ctx={ctx} />
+    <ReissuePanel ctx={ctx} />
     <Card
       title="Tax invoices"
       actions={mayApprove && pending.length > 0 ? (

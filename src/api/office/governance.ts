@@ -724,3 +724,33 @@ export function makeDemoResident(client: ApiClient, email: string): Promise<{ cr
 export function switchOffDemoResident(client: ApiClient): Promise<{ changed: boolean; state: DemoResidentState }> {
   return client.post('/api/admin/demo-resident/switch-off', {});
 }
+
+// --- re-issuing a month's tax invoices ---------------------------------------------
+
+export interface ReissuePlan {
+  readonly period: string;
+  readonly on: string;
+  readonly newSeries: string;
+  readonly counts: { readonly found: number; readonly ready: number; readonly leftAlone: number; readonly paidOrPartlyPaid: number; readonly withoutEmail: number };
+  readonly totals: { readonly grossPaise: number; readonly movedToAdvancePaise: number };
+  readonly leftAlone: ReadonlyArray<{ flatNo: string; taxInvoiceNo: string; why: string }>;
+  readonly rows: ReadonlyArray<{ documentId: string; flatNo: string; taxInvoiceNo: string; proformaNo: string; grossPaise: number; settledPaise: number; emails: string[]; blocked: string | null }>;
+  readonly done: ReadonlyArray<{ flatNo: string; oldNo: string; newNo: string; creditNoteNo: string | null; grossPaise: number; at: string }>;
+}
+
+export function reissuePlan(client: ApiClient, period: string): Promise<ReissuePlan> {
+  return client.get(`/api/billing/periods/${encodeURIComponent(period)}/reissue`);
+}
+
+export function runReissue(client: ApiClient, period: string, reason: string): Promise<{
+  reissued: number; failed: number; remaining: number; results: ReadonlyArray<{ flatNo: string; oldNo: string; ok: boolean; newNo?: string; error?: string }>;
+}> {
+  return client.post(`/api/billing/periods/${encodeURIComponent(period)}/reissue`, { reason, confirm: true, limit: 20 });
+}
+
+/** A sample re-issued invoice: done and rolled back on the server; only the PDF comes back. */
+export function reissueSamplePdf(client: ApiClient, period: string, documentId?: string): Promise<Blob> {
+  return client.call<Blob>(`/api/billing/periods/${encodeURIComponent(period)}/reissue/sample`, {
+    method: 'POST', body: documentId === undefined ? {} : { documentId }, expect: 'blob',
+  });
+}

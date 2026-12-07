@@ -51,10 +51,15 @@ export async function emailTaxInvoice(
     const generated = await generateDocument(tx, {
       societyId: input.societyId, kind: 'tax-invoice', documentId: input.documentId, asAt: input.today, reprint: true,
     });
-    return { doc, pdf: generated.pdf, againstPayment: (generated.payload as { payment?: unknown }).payment !== undefined };
+    // A re-issued invoice says which one it replaces.
+    const replaced = (await tx.query<{ tax_invoice_no: string }>(
+      `SELECT tax_invoice_no FROM billing_documents WHERE society_id = $1 AND state = 'cancelled' AND cancelled_reason LIKE $2 LIMIT 1`,
+      [input.societyId, `Re-issued as ${doc.tax_invoice_no ?? ''} %`],
+    )).rows[0]?.tax_invoice_no ?? null;
+    return { doc, pdf: generated.pdf, againstPayment: (generated.payload as { payment?: unknown }).payment !== undefined, replaced };
   });
   if (prepared === null) return { outcome: 'failed', note: 'That document is not an issued tax invoice.' };
-  const { doc, pdf, againstPayment } = prepared;
+  const { doc, pdf, againstPayment, replaced } = prepared;
   const no = doc.tax_invoice_no as string;
 
   let outcome: MailOutcome;
@@ -88,6 +93,7 @@ export async function emailTaxInvoice(
           text:
             `Dear member,\n\nPlease find attached tax invoice ${no} for unit ${doc.flat_no}, ` +
             `maintenance for ${doc.period}${againstPayment ? ', issued against your payment' : ''}.\n` +
+            (replaced === null ? '' : `This invoice replaces ${replaced}, which is cancelled (it showed an old address). The amount is unchanged; nothing more is due because of this.\n`) +
             `Invoice value: INR ${(Number(doc.gross) / 100).toFixed(2)}.\n\n` +
             'Kindly quote the invoice number in any correspondence.',
           attachments: [{ filename: `${no.replace(/[^A-Za-z0-9.-]/g, '-')}.pdf`, contentType: 'application/pdf', body: pdf }],
