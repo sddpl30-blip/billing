@@ -22,7 +22,11 @@ export interface MailResult { readonly outcome: MailOutcome; readonly note: stri
 
 export async function emailTaxInvoice(
   pool: PgPool, email: EmailProvider,
-  input: { societyId: string; documentId: string; userId: string | null; userLabel: string; requestId: string; today: string },
+  input: {
+    societyId: string; documentId: string; userId: string | null; userLabel: string; requestId: string; today: string;
+    /** The office's own message, printed above the usual text (e.g. "Please ignore the earlier e-mail"). */
+    topNote?: string | null;
+  },
 ): Promise<MailResult> {
   // Held until the society's tax identity is confirmed: nothing is sent and
   // nothing is recorded as an attempt, so the invoice stays "not sent yet".
@@ -91,6 +95,7 @@ export async function emailTaxInvoice(
           to: sendTo.join(', '),
           subject: `Tax invoice ${no} — unit ${doc.flat_no}, ${doc.period}`,
           text:
+            (topNoteText(input.topNote) === '' ? '' : `${topNoteText(input.topNote)}\n\n`) +
             `Dear member,\n\nPlease find attached tax invoice ${no} for unit ${doc.flat_no}, ` +
             `maintenance for ${doc.period}${againstPayment ? ', issued against your payment' : ''}.\n` +
             (replaced === null ? '' : `This invoice replaces ${replaced}, which is cancelled (it showed an old address). The amount is unchanged; nothing more is due because of this.\n`) +
@@ -119,8 +124,13 @@ export async function emailTaxInvoice(
     await audit(tx, {
       societyId: input.societyId, actorUser: input.userId, actorLabel: input.userLabel,
       action: 'tax-invoice.email', subjectTable: 'billing_documents', subjectId: input.documentId,
-      detail: { taxInvoiceNo: no, outcome, failure }, requestId: input.requestId,
+      detail: { taxInvoiceNo: no, outcome, failure, ...(topNoteText(input.topNote) === '' ? {} : { topNote: topNoteText(input.topNote) }) }, requestId: input.requestId,
     });
   });
   return { outcome, note };
+}
+
+/** The office's message for the top of an e-mail: one paragraph, at most 500 characters. */
+export function topNoteText(note: string | null | undefined): string {
+  return (note ?? '').replace(/\s+/g, ' ').trim().slice(0, 500);
 }

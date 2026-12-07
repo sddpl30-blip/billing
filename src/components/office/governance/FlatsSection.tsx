@@ -357,6 +357,7 @@ function ResendDialog({ ctx, flat, onClose }: { ctx: OfficeContext; flat: FlatRo
     [ctx, flat.id],
   );
   const [chosen, setChosen] = useState('');
+  const [topNote, setTopNote] = useState('');
   const history = useLoad(() => (chosen === '' ? Promise.resolve([]) : listDispatches(ctx.client, chosen)), [ctx, chosen]);
   const { busy, run } = useWrite(ctx, history.refresh);
   const list = docs.data ?? [];
@@ -367,7 +368,7 @@ function ResendDialog({ ctx, flat, onClose }: { ctx: OfficeContext; flat: FlatRo
       onClose={onClose}
       onSubmit={() => {
         if (chosen === '') return;
-        void run('resend', () => resendBill(ctx.client, chosen), r => (r as { note: string }).note);
+        void run('resend', () => resendBill(ctx.client, chosen, topNote), r => (r as { note: string }).note);
       }}
     >
       <LoadState loaded={docs} empty="This flat has no released bill." isEmpty={list.length === 0} />
@@ -378,6 +379,13 @@ function ResendDialog({ ctx, flat, onClose }: { ctx: OfficeContext; flat: FlatRo
             <option value="">Choose…</option>
             {list.map(d => <option key={d.id} value={d.id}>{d.taxInvoiceNo ?? d.proformaNo} · {d.period}</option>)}
           </select>
+        </div>
+      )}
+      {list.length > 0 && (
+        <div>
+          <label htmlFor="rs-topnote" className={labelClass}>Message at the top of the e-mail (optional)</label>
+          <textarea id="rs-topnote" className={inputClass} rows={2} maxLength={500} value={topNote} onChange={e => setTopNote(e.target.value)}
+            placeholder="e.g. Please ignore the earlier e-mail; this is the corrected bill." />
         </div>
       )}
       {chosen !== '' && (

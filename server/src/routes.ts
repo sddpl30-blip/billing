@@ -39,7 +39,7 @@ import {
 } from './posting';
 import { formatRupees, percentOf } from '../../src/accounting/money';
 import { ownerMailSql, recipientsOf } from './contactEmails';
-import { emailTaxInvoice } from './taxInvoiceMail';
+import { emailTaxInvoice, topNoteText } from './taxInvoiceMail';
 import { issueForPeriod, issueTaxInvoice } from './taxInvoiceIssue';
 import { reissueCandidates, reissueMapping, reissueOne, reissueSample } from './reissue';
 import { htmlWithPayButton, payLink } from './residentPay';
@@ -921,6 +921,8 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     const principal = need(ctx, 'billing.release');
     const input = ctx.body(v.object({
       channel: v.enumOf(['email', 'in-app'] as const),
+      /** The office's message for the top of the e-mail, e.g. "Please ignore the earlier e-mail". */
+      note: v.text({ max: 500 }).optional(),
     }));
 
     const result = await pool.transaction(async (tx) => {
@@ -979,7 +981,9 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
             });
             const dueText = doc.due_on;
             const link = payLink(deps.config.allowedOrigin, ctx.params.id);
+            const top = topNoteText(input.note);
             const text =
+              (top === '' ? '' : `${top}\n\n`) +
               `Dear member,\n\nPlease find attached proforma invoice ${doc.proforma_no} for unit ` +
               `${doc.flat_no}, maintenance for ${doc.period}.\n` +
               `Amount: INR ${(Number(doc.gross) / 100).toFixed(2)} (plus any previous outstanding shown on the invoice).\n` +
@@ -1251,7 +1255,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
   const sendPeriodTaxInvoices = route('POST', '/api/billing/periods/:period/send-tax-invoices', async (ctx) => {
     const principal = who(ctx);
     if (!hasPermission(principal, 'billing.release') && !hasPermission(principal, 'billing.convert')) requirePermission(principal, 'billing.release');
-    const input = ctx.body(v.object({ limit: v.int({ min: 1, max: 40 }).optional() }));
+    const input = ctx.body(v.object({ limit: v.int({ min: 1, max: 40 }).optional(), note: v.text({ max: 500 }).optional() }));
     const period = periodOf(ctx.params.period);
     // Only invoices that have not gone out. One that failed or was blocked is
     // tried again on the next press (after the address is fixed or unblocked);
@@ -1275,7 +1279,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     for (const row of batch) {
       const mailed = await emailTaxInvoice(pool, deps.email, {
         societyId: principal.societyId, documentId: row.id, userId: principal.userId,
-        userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(),
+        userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(), topNote: input.note ?? null,
       });
       results.push({ documentId: row.id, outcome: mailed.outcome, note: mailed.note });
     }
@@ -1388,9 +1392,10 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
   const resendTaxInvoice = route('POST', '/api/billing/documents/:id/resend-tax-invoice', async (ctx) => {
     const principal = who(ctx);
     if (!hasPermission(principal, 'billing.release') && !hasPermission(principal, 'billing.convert')) requirePermission(principal, 'billing.release');
+    const input = ctx.body(v.object({ note: v.text({ max: 500 }).optional() }));
     const mailed = await emailTaxInvoice(pool, deps.email, {
       societyId: principal.societyId, documentId: ctx.params.id, userId: principal.userId,
-      userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(),
+      userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(), topNote: input.note ?? null,
     });
     return ok({ email: mailed.outcome, note: mailed.note });
   });

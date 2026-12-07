@@ -5890,6 +5890,34 @@ await check('old invoices are cancelled with credit notes and issued again under
   psql(`DELETE FROM society_settings WHERE society_id = '${oFixture.societyId}' AND key = 'billing.invoicePrefix';`);
 });
 
+suite('a message at the top of the e-mail');
+
+await check('the office can put its own message above a tax invoice e-mail; without one the e-mail starts as usual', async () => {
+  const { emailTaxInvoice, topNoteText } = await import('../.server-build/server/src/taxInvoiceMail.js');
+  const { isoDateInIndia } = await import('../.server-build/src/accounting/clock.js');
+  const sent = [];
+  const fake = { name: 'fake', delivers: true, async send(m) { sent.push(m); return { provider: 'fake', providerMessageId: String(sent.length) }; } };
+  const doc = psql(`SELECT d.id FROM billing_documents d
+      JOIN flat_ownership fo ON fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL
+      JOIN owners o ON o.id = fo.owner_id
+     WHERE d.society_id = '${fixture.societyId}' AND d.state = 'tax-invoice' AND d.opening_batch_id IS NULL AND coalesce(btrim(o.email), '') <> ''
+     ORDER BY d.tax_invoice_no LIMIT 1;`).out;
+  truthy(doc !== '', 'an issued tax invoice with an owner address');
+  confirmTaxIdentity(fixture.societyId, true);
+  const pool = new PgPool(connectionFromEnv(process.env));
+  try {
+    const base = { societyId: fixture.societyId, documentId: doc, userId: null, userLabel: 'test', requestId: 'top-note', today: isoDateInIndia() };
+    equal((await emailTaxInvoice(pool, fake, { ...base, topNote: '  Please ignore the earlier e-mail.\n The address was wrong. ' })).outcome, 'sent', 'sent');
+    matches(sent[0].text, /^Please ignore the earlier e-mail\. The address was wrong\.\n\nDear member,/, 'the message comes first, on one line');
+    await emailTaxInvoice(pool, fake, base);
+    matches(sent[1].text, /^Dear member,/, 'without one, the usual opening');
+    equal(topNoteText('x'.repeat(600)).length, 500, 'at most 500 characters');
+  } finally {
+    confirmTaxIdentity(fixture.societyId, false);
+    await pool.end();
+  }
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {

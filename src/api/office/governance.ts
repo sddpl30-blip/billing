@@ -579,8 +579,10 @@ export async function listDispatches(client: ApiClient, documentId: string): Pro
 }
 
 /** E-mails a released bill again, to the owner's addresses as they now stand. Logged in the dispatch history. */
-export function resendBill(client: ApiClient, documentId: string): Promise<{ delivered: boolean; note: string }> {
-  return client.post(`/api/billing/documents/${encodeURIComponent(documentId)}/release`, { channel: 'email' });
+export function resendBill(client: ApiClient, documentId: string, topNote?: string): Promise<{ delivered: boolean; note: string }> {
+  return client.post(`/api/billing/documents/${encodeURIComponent(documentId)}/release`, {
+    channel: 'email', ...(topNote === undefined || topNote.trim() === '' ? {} : { note: topNote.trim() }),
+  });
 }
 
 // --- the mail service's block-list ---------------------------------------------
@@ -651,8 +653,9 @@ export function approveTaxInvoices(client: ApiClient, ids: string[]): Promise<Ta
   return client.post('/api/tax-invoice-requests/approve', { ids });
 }
 
-export function resendTaxInvoice(client: ApiClient, documentId: string): Promise<{ email: string; note: string }> {
-  return client.post(`/api/billing/documents/${encodeURIComponent(documentId)}/resend-tax-invoice`, {});
+export function resendTaxInvoice(client: ApiClient, documentId: string, topNote?: string): Promise<{ email: string; note: string }> {
+  return client.post(`/api/billing/documents/${encodeURIComponent(documentId)}/resend-tax-invoice`,
+    topNote === undefined || topNote.trim() === '' ? {} : { note: topNote.trim() });
 }
 
 // --- a month's tax invoices ------------------------------------------------------
@@ -696,10 +699,12 @@ export function generatePeriodTaxInvoices(client: ApiClient, period: string): Pr
   return client.post(`/api/billing/periods/${encodeURIComponent(period)}/generate-tax-invoices`, {});
 }
 
-export function sendPeriodTaxInvoices(client: ApiClient, period: string): Promise<{
+export function sendPeriodTaxInvoices(client: ApiClient, period: string, topNote?: string): Promise<{
   attempted: number; remaining: number; results: ReadonlyArray<{ documentId: string; outcome: string; note: string }>;
 }> {
-  return client.post(`/api/billing/periods/${encodeURIComponent(period)}/send-tax-invoices`, { limit: 40 });
+  return client.post(`/api/billing/periods/${encodeURIComponent(period)}/send-tax-invoices`, {
+    limit: 40, ...(topNote === undefined || topNote.trim() === '' ? {} : { note: topNote.trim() }),
+  });
 }
 
 // --- the demo resident for the payment gateway review --------------------------

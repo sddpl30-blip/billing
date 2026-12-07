@@ -32,6 +32,7 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
   const [period, setPeriod] = useState(currentPeriod());
   const [asked, setAsked] = useState(period);
   const [reviewing, setReviewing] = useState(false);
+  const [topNote, setTopNote] = useState('');
   const month = useLoad(() => listPeriodTaxInvoices(ctx.client, asked), [ctx, asked]);
   const { busy, run } = useWrite(ctx, month.refresh);
   const mayIssue = ctx.can('billing.convert');
@@ -56,7 +57,7 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
     void run('send', async () => {
       let attempted = 0;
       for (let round = 0; round < 20; round += 1) {
-        const r = await sendPeriodTaxInvoices(ctx.client, data.period);
+        const r = await sendPeriodTaxInvoices(ctx.client, data.period, topNote);
         attempted += r.attempted;
         if (r.remaining === 0 || r.attempted === 0) break;
       }
@@ -133,6 +134,11 @@ function PeriodTaxInvoices({ ctx }: { ctx: OfficeContext }) {
                   </li>
                 ))}
               </ul>
+              <div>
+                <label htmlFor="gov-ti-topnote" className={labelClass}>Message at the top of the e-mail (optional)</label>
+                <textarea id="gov-ti-topnote" className={inputClass} rows={2} maxLength={500} value={topNote} onChange={e => setTopNote(e.target.value)}
+                  placeholder="e.g. Please ignore the tax invoice e-mailed earlier; this one replaces it (the address was wrong)." />
+              </div>
               <Button tone="primary" disabled={busy !== null} onClick={approveAndSend}>
                 {busy === 'send' ? 'Sending…' : `Approve and send ${toSend.length} e-mail${toSend.length === 1 ? '' : 's'}`}
               </Button>
@@ -353,7 +359,11 @@ export function TaxInvoicesSection({ ctx }: { ctx: OfficeContext }) {
         {issued && (
           <div className="flex flex-wrap gap-1">
             {mayResend && (
-              <Button disabled={busy !== null} onClick={() => void run(`resend:${r.id}`, () => resendTaxInvoice(ctx.client, r.documentId), x => (x as { note: string }).note)}
+              <Button disabled={busy !== null} onClick={() => {
+                const note = window.prompt('Message at the top of the e-mail (optional), e.g. "Please ignore the earlier e-mail":', '');
+                if (note === null) return;
+                void run(`resend:${r.id}`, () => resendTaxInvoice(ctx.client, r.documentId, note), x => (x as { note: string }).note);
+              }}
                 aria-label={`Resend ${r.taxInvoiceNo ?? 'tax invoice'}`}>Resend</Button>
             )}
             <Button onClick={() => void download(r.documentId)} aria-label={`Download PDF of ${r.taxInvoiceNo ?? 'tax invoice'}`}>Print / Download PDF</Button>
