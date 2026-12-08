@@ -109,6 +109,8 @@ export const SETTING_KEYS = {
   TAX_IDENTITY_CONFIRMED: 'billing.taxIdentityConfirmed',
   QUICK_MESSAGES: 'email.quickMessages',
   AUTO_CYCLE: 'billing.autoCycle',
+  DUE_DATE_CONVERSION: 'billing.dueDateConversion',
+  ROUND_OFF: 'billing.roundOff',
 } as const;
 
 /**
@@ -269,6 +271,16 @@ export async function reminderDaysBefore(tx: Queryable, societyId: string): Prom
  * second person. Until then every tax invoice e-mail is held, so no owner
  * receives an invoice carrying a placeholder registration.
  */
+/**
+ * Whether an unpaid bill becomes a tax invoice on its due date. On unless the
+ * committee switched it off and a second person approved that: an unapproved
+ * "off" changes nothing, since it moves when GST falls due.
+ */
+export async function dueDateConversionOn(tx: Queryable, societyId: string): Promise<boolean> {
+  const row = await readOne(tx, societyId, SETTING_KEYS.DUE_DATE_CONVERSION);
+  return !(row?.value === false && row.approved);
+}
+
 export async function taxIdentityConfirmed(tx: Queryable, societyId: string): Promise<boolean> {
   const row = await readOne(tx, societyId, SETTING_KEYS.TAX_IDENTITY_CONFIRMED);
   return row?.value === true && row.approved;

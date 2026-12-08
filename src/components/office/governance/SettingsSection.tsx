@@ -43,6 +43,10 @@ const KNOWN: Record<string, { label: string; treatment: boolean; help: string }>
     label: 'Reminder before due date (days)', treatment: false,
     help: 'Owners of unpaid bills are e-mailed a reminder, with a Pay online button, this many days before the due date (1 to 15). Each bill is reminded once. Leave unset for no reminders. Takes effect when saved.',
   },
+  'billing.dueDateConversion': {
+    label: 'Tax invoice on the due date', treatment: true,
+    help: 'On (as before): a bill still unpaid on its due date becomes a tax invoice that day. Off: a tax invoice is issued only when the payment comes. Confirm with the CA first. Takes effect once a second person approves it.',
+  },
   'billing.dayOfMonth': { label: 'Billing day of month', treatment: false, help: 'The day of the month the monthly run is scheduled for.' },
 };
 
@@ -82,12 +86,16 @@ const ARREARS_LABEL = 'billing.arrearsLabelDate';
 const CONVERSION_MODE = 'billing.conversionMode';
 const REMINDER_DAYS = 'billing.reminderDaysBefore';
 const TAX_IDENTITY = 'billing.taxIdentityConfirmed';
+const DUE_DATE_CONVERSION = 'billing.dueDateConversion';
 /** Working settings: they take effect when saved and carry no sign-off. */
 const NO_SIGN_OFF = [ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS];
 
 function describe(key: string, value: unknown): string {
   if (key === TAX_IDENTITY) {
     return value === true ? 'Confirmed: tax invoices may be e-mailed once approved' : 'Not confirmed: every tax invoice e-mail is held';
+  }
+  if (key === DUE_DATE_CONVERSION) {
+    return value === false ? 'Off: a tax invoice only when the payment comes' : 'On: an unpaid bill becomes a tax invoice on its due date';
   }
   if (key === REMINDER_DAYS) {
     return typeof value === 'number' ? `${value} day${value === 1 ? '' : 's'} before the due date` : 'Off: no reminder e-mails';
@@ -136,7 +144,7 @@ export function SettingsSection({ ctx }: { ctx: OfficeContext }) {
   // The two treatments are always listed: absent is a real state with a
   // meaning (no GST; fund credited directly) that someone may need to change.
   const rows: Array<Setting | { key: string; missing: true }> = [
-    ...[GST, FUNDS_THROUGH_INCOME, TAX_IDENTITY, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS]
+    ...[GST, FUNDS_THROUGH_INCOME, TAX_IDENTITY, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, DUE_DATE_CONVERSION, REMINDER_DAYS]
       .filter(k => !stored.some(s => s.key === k))
       .map(k => ({ key: k, missing: true as const })),
     ...stored,
@@ -271,7 +279,7 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
   const [threshold, setThreshold] = useState(typeof gst.memberThresholdRupees === 'number' ? String(gst.memberThresholdRupees) : '');
   const [sinkingTaxable, setSinkingTaxable] = useState(gst.sinkingFundTaxable === true);
   const [roundToRupee, setRoundToRupee] = useState(gst.roundToRupee === true);
-  const [flag, setFlag] = useState(current === true);
+  const [flag, setFlag] = useState(settingKey === DUE_DATE_CONVERSION ? current !== false : current === true);
   const [text, setText] = useState(
     settingKey === GST || settingKey === FUNDS_THROUGH_INCOME || settingKey === TAX_IDENTITY ? ''
       : current === undefined ? '' : typeof current === 'string' ? current : JSON.stringify(current),
@@ -303,7 +311,7 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
       }
       return value;
     }
-    if (settingKey === FUNDS_THROUGH_INCOME || settingKey === TAX_IDENTITY) return flag;
+    if (settingKey === FUNDS_THROUGH_INCOME || settingKey === TAX_IDENTITY || settingKey === DUE_DATE_CONVERSION) return flag;
     if (settingKey === 'billing.invoicePrefix') return text.trim();
     if (settingKey === CONVERSION_MODE) {
       if (text !== 'immediate' && text !== 'approval' && text !== 'on-release') throw new Error('Choose immediate, approval or on release.');
@@ -406,7 +414,15 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
           </label>
         </div>
       )}
-      {settingKey !== GST && settingKey !== FUNDS_THROUGH_INCOME && settingKey !== TAX_IDENTITY && (
+      {settingKey === DUE_DATE_CONVERSION && (
+        <div className="flex items-start gap-2">
+          <input id="gov-due-date-conversion" type="checkbox" data-autofocus checked={flag} onChange={e => setFlag(e.target.checked)} className="mt-0.5 w-4 h-4 accent-[var(--mv-accent)]" />
+          <label htmlFor="gov-due-date-conversion" className="text-sm text-[var(--mv-ink)]">
+            Issue the tax invoice on the due date when the bill is still unpaid (untick for "only on payment")
+          </label>
+        </div>
+      )}
+      {settingKey !== GST && settingKey !== FUNDS_THROUGH_INCOME && settingKey !== TAX_IDENTITY && settingKey !== DUE_DATE_CONVERSION && (
         <div>
           <label htmlFor="gov-setting-value" className={labelClass}>{KNOWN[settingKey] === undefined ? 'Value (JSON)' : 'Value'}</label>
           {settingKey === CONVERSION_MODE
