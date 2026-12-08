@@ -1735,20 +1735,57 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
    * so sending the same confirmed upload twice cannot take the money twice.
    */
   const importPayments = route('POST', '/api/payments/import', async (ctx) => {
-    const principal = need(ctx, 'payment.record');
     const input = ctx.body(v.object({
       csv: v.string({ min: 1, max: BULK_PAYMENTS_MAX_BYTES }),
       confirm: v.boolean(),
       bankAccountId: v.uuid().optional(),
+      /** Each line becomes a receipt request for the treasurer to approve, instead of a receipt now. */
+      asRequests: v.boolean().optional(),
+      fileName: v.text({ max: 120 }).optional(),
     }));
+    const principal = need(ctx, input.asRequests === true ? 'payment.request' : 'payment.record');
+    if (input.asRequests === true) await requestsReady();
     const key = input.confirm ? idempotencyKey(ctx) : null;
 
     const outcome = await pool.transaction(async (tx) => {
-      const lines = await checkBulkPayments(tx, {
+      const checked = await checkBulkPayments(tx, {
         societyId: principal.societyId, csv: input.csv, today: today(),
       });
+      // A line already waiting for approval from an earlier upload is a duplicate too.
+      // One query at a time: a transaction's connection does not take them in parallel.
+      const lines: typeof checked = [];
+      for (const l of checked) {
+        if (input.asRequests !== true || l.flatId === null || l.amountPaise === null || l.receivedOn === null) { lines.push(l); continue; }
+        const open = await tx.query(
+          `SELECT 1 FROM receipt_requests WHERE society_id = $1 AND kind = 'add' AND decision IS NULL
+              AND flat_id = $2 AND amount_paise = $3 AND received_on = $4 AND COALESCE(instrument_ref, '') = $5`,
+          [principal.societyId, l.flatId, l.amountPaise, l.receivedOn, l.reference ?? ''],
+        );
+        lines.push(open.rows[0] === undefined ? l : { ...l, problems: [...l.problems, 'already waiting for approval from an earlier upload'] });
+      }
       const bad = lines.filter(l => l.problems.length > 0);
-      if (key === null || bad.length > 0) return { lines, receipts: null };
+      if (key === null || bad.length > 0) return { lines, receipts: null, requests: null };
+
+      if (input.asRequests === true) {
+        const label = `Bulk upload${input.fileName ? ` ${input.fileName}` : ''} on ${today()}`;
+        const requests = [];
+        for (const line of lines) {
+          const made = await tx.query<{ id: string }>(
+            `INSERT INTO receipt_requests
+               (society_id, kind, flat_id, amount_paise, received_on, method, instrument_ref, bank_account_id, reason, requested_by)
+             VALUES ($1,'add',$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+            [principal.societyId, line.flatId, line.amountPaise, line.receivedOn, line.method, line.reference,
+              input.bankAccountId ?? null, `${label}, line ${line.line}`, principal.userId],
+          );
+          requests.push({ line: line.line, flatNo: line.flatNo, id: made.rows[0].id, amountPaise: line.amountPaise });
+        }
+        await audit(tx, {
+          societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+          action: 'payment.request', subjectTable: 'receipt_requests', subjectId: requests[0]?.id ?? 'none',
+          detail: { kind: 'bulk-add', lines: requests.length, label }, requestId: ctx.requestId,
+        });
+        return { lines, receipts: null, requests };
+      }
 
       const receipts = [];
       for (const line of lines) {
@@ -1763,12 +1800,12 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         }, `${key}:line-${line.line}`, ctx.requestId);
         receipts.push({ line: line.line, flatNo: line.flatNo, receiptNo: receipt.receiptNo, amountPaise: line.amountPaise });
       }
-      return { lines, receipts };
+      return { lines, receipts, requests: null };
     });
 
     const totalPaise = outcome.lines.reduce((sum, l) => sum + (l.amountPaise ?? 0), 0);
     const problems = outcome.lines.filter(l => l.problems.length > 0).length;
-    if (input.confirm && outcome.receipts === null) {
+    if (input.confirm && outcome.receipts === null && outcome.requests === null) {
       throw conflict(
         `${problems} of ${outcome.lines.length} lines have problems, so nothing was recorded. ` +
         'Fix them in the file and check it again.',
@@ -1780,7 +1817,10 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       totalPaise,
       lines: outcome.lines,
       recorded: outcome.receipts,
-      note: outcome.receipts === null
+      requested: outcome.requests,
+      note: outcome.requests !== null
+        ? `${outcome.requests.length} receipts are waiting for the treasurer's approval. Nothing is in the books until approved.`
+        : outcome.receipts === null
         ? (problems === 0
           ? `All ${outcome.lines.length} lines are ready. Nothing has been recorded yet.`
           : `${problems} line${problems === 1 ? ' has' : 's have'} a problem. Nothing has been recorded.`)
@@ -1941,7 +1981,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
          LEFT JOIN users du ON du.id = r.decided_by
         WHERE r.society_id = $1
         ORDER BY (r.decision IS NULL) DESC, r.requested_at DESC
-        LIMIT 100`,
+        LIMIT 2000`,
       [principal.societyId],
     );
     return ok({
@@ -2011,6 +2051,61 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     return created({ id, note: 'Prepared. The treasurer has to approve it before anything is posted.' });
   });
 
+  /** Decides one receipt request inside the caller's transaction: posts it, or records the rejection. */
+  const decideOneRequest = async (
+    tx: Queryable, principal: Principal, id: string, decision: 'approved' | 'rejected', note0: string | undefined, requestId: string,
+  ): Promise<string> => {
+    const found = await tx.query<{
+      kind: string; flat_id: string | null; amount_paise: string | null; received_on: string | null;
+      method: string | null; instrument_ref: string | null; bank_account_id: string | null;
+      payment_id: string | null; effective_on: string | null; reason: string; requested_by: string; decision: string | null;
+    }>(
+      `SELECT kind, flat_id, amount_paise::text, received_on::text, method, instrument_ref, bank_account_id,
+              payment_id, effective_on::text, reason, requested_by, decision
+         FROM receipt_requests WHERE id = $1 AND society_id = $2 FOR UPDATE`,
+      [id, principal.societyId],
+    );
+    const req = found.rows[0];
+    if (req === undefined) throw notFound('That request');
+    if (req.decision !== null) throw conflict('That request has already been decided.');
+    if (req.requested_by === principal.userId) {
+      throw new ForbiddenError('You prepared this request, so someone else has to decide it.');
+    }
+    let resultPaymentId: string | null = null;
+    let reversalEntryId: string | null = null;
+    let note = decision === 'rejected' ? 'Rejected. Nothing was posted.' : '';
+    if (decision === 'approved') {
+      if (req.kind === 'add') {
+        const flat = await tx.query<{ flat_no: string }>('SELECT flat_no FROM flats WHERE id = $1', [req.flat_id]);
+        const done = await takePayment(tx, principal, {
+          flatId: req.flat_id as string, flatNo: flat.rows[0].flat_no,
+          amountPaise: Number(req.amount_paise), receivedOn: req.received_on as string, method: req.method as string,
+          ...(req.instrument_ref === null ? {} : { instrumentRef: req.instrument_ref }),
+          ...(req.bank_account_id === null ? {} : { bankAccountId: req.bank_account_id }),
+        }, `receipt-request:${id}`, requestId);
+        resultPaymentId = (done as { paymentId?: string }).paymentId ?? null;
+        note = `Approved and recorded as ${(done as { receiptNo?: string }).receiptNo ?? 'a receipt'}.`;
+      } else {
+        const reversed = await reverseReceipt(tx, principal, {
+          paymentId: req.payment_id as string, on: req.effective_on as string, reason: req.reason, requestId: requestId,
+        });
+        reversalEntryId = reversed.reversalEntryId;
+        note = `Approved. Receipt ${reversed.receiptNo} is reversed by a mirror entry; the history stays.`;
+      }
+    }
+    await tx.query(
+      `UPDATE receipt_requests SET decided_by = $2, decided_at = now(), decision = $3, decision_note = $4,
+              result_payment_id = $5, reversal_entry_id = $6 WHERE id = $1`,
+      [id, principal.userId, decision, note0 ?? null, resultPaymentId, reversalEntryId],
+    );
+    await audit(tx, {
+      societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+      action: 'payment.request.decide', subjectTable: 'receipt_requests', subjectId: id,
+      detail: { decision: decision, kind: req.kind }, requestId: requestId,
+    });
+    return note;
+  };
+
   const decideReceiptRequest = route('POST', '/api/receipt-requests/:id/decide', async (ctx) => {
     const principal = need(ctx, 'payment.reverse');
     await requestsReady();
@@ -2021,58 +2116,40 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     if (input.decision === 'rejected' && (input.note ?? '').trim().length < 3) {
       throw badRequest('Say why it is rejected.');
     }
-    const result = await pool.transaction(async (tx) => {
-      const found = await tx.query<{
-        kind: string; flat_id: string | null; amount_paise: string | null; received_on: string | null;
-        method: string | null; instrument_ref: string | null; bank_account_id: string | null;
-        payment_id: string | null; effective_on: string | null; reason: string; requested_by: string; decision: string | null;
-      }>(
-        `SELECT kind, flat_id, amount_paise::text, received_on::text, method, instrument_ref, bank_account_id,
-                payment_id, effective_on::text, reason, requested_by, decision
-           FROM receipt_requests WHERE id = $1 AND society_id = $2 FOR UPDATE`,
-        [ctx.params.id, principal.societyId],
-      );
-      const req = found.rows[0];
-      if (req === undefined) throw notFound('That request');
-      if (req.decision !== null) throw conflict('That request has already been decided.');
-      if (req.requested_by === principal.userId) {
-        throw new ForbiddenError('You prepared this request, so someone else has to decide it.');
-      }
-      let resultPaymentId: string | null = null;
-      let reversalEntryId: string | null = null;
-      let note = input.decision === 'rejected' ? 'Rejected. Nothing was posted.' : '';
-      if (input.decision === 'approved') {
-        if (req.kind === 'add') {
-          const flat = await tx.query<{ flat_no: string }>('SELECT flat_no FROM flats WHERE id = $1', [req.flat_id]);
-          const done = await takePayment(tx, principal, {
-            flatId: req.flat_id as string, flatNo: flat.rows[0].flat_no,
-            amountPaise: Number(req.amount_paise), receivedOn: req.received_on as string, method: req.method as string,
-            ...(req.instrument_ref === null ? {} : { instrumentRef: req.instrument_ref }),
-            ...(req.bank_account_id === null ? {} : { bankAccountId: req.bank_account_id }),
-          }, `receipt-request:${ctx.params.id}`, ctx.requestId);
-          resultPaymentId = (done as { paymentId?: string }).paymentId ?? null;
-          note = `Approved and recorded as ${(done as { receiptNo?: string }).receiptNo ?? 'a receipt'}.`;
-        } else {
-          const reversed = await reverseReceipt(tx, principal, {
-            paymentId: req.payment_id as string, on: req.effective_on as string, reason: req.reason, requestId: ctx.requestId,
-          });
-          reversalEntryId = reversed.reversalEntryId;
-          note = `Approved. Receipt ${reversed.receiptNo} is reversed by a mirror entry; the history stays.`;
-        }
-      }
-      await tx.query(
-        `UPDATE receipt_requests SET decided_by = $2, decided_at = now(), decision = $3, decision_note = $4,
-                result_payment_id = $5, reversal_entry_id = $6 WHERE id = $1`,
-        [ctx.params.id, principal.userId, input.decision, input.note ?? null, resultPaymentId, reversalEntryId],
-      );
-      await audit(tx, {
-        societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
-        action: 'payment.request.decide', subjectTable: 'receipt_requests', subjectId: ctx.params.id,
-        detail: { decision: input.decision, kind: req.kind }, requestId: ctx.requestId,
-      });
-      return note;
-    });
+    const result = await pool.transaction(tx => decideOneRequest(tx, principal, ctx.params.id, input.decision, input.note, ctx.requestId));
     return ok({ note: result });
+  });
+
+  /**
+   * Approves (or rejects) many receipt requests at once, such as a bank
+   * upload of a month's payments. Each in its own transaction, so one
+   * refusal does not undo the rest; stops well inside the time limit and
+   * says how many remain, for the screen to call again.
+   */
+  const decideManyReceiptRequests = route('POST', '/api/receipt-requests/decide-many', async (ctx) => {
+    const principal = need(ctx, 'payment.reverse');
+    await requestsReady();
+    const input = ctx.body(v.object({
+      ids: v.array(v.uuid(), { max: 2000 }),
+      decision: v.enumOf(['approved', 'rejected'] as const),
+      note: v.text({ max: 500 }).optional(),
+    }));
+    if (input.decision === 'rejected' && (input.note ?? '').trim().length < 3) {
+      throw badRequest('Say why they are rejected.');
+    }
+    const stopAt = Date.now() + BATCH_BUDGET_MS;
+    const done: Array<{ id: string; note: string }> = [];
+    const failed: Array<{ id: string; why: string }> = [];
+    let next = 0;
+    for (; next < input.ids.length && Date.now() < stopAt; next += 1) {
+      const id = input.ids[next];
+      try {
+        done.push({ id, note: await pool.transaction(tx => decideOneRequest(tx, principal, id, input.decision, input.note, ctx.requestId)) });
+      } catch (err) {
+        failed.push({ id, why: err instanceof Error ? err.message : 'failed' });
+      }
+    }
+    return ok({ done, failed, remaining: input.ids.length - next, remainingIds: input.ids.slice(next) });
   });
 
   const flatDues = route('GET', '/api/flats/:id/dues', async (ctx) => {
@@ -3470,7 +3547,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     reissuePlan, reissueSamplePdf, reissueRun, reissueMap,
     cancelDocument, cancelUnsentPeriod,
     recordPayment, importPayments, listPayments, reversePayment,
-    listReceiptRequests, requestReceipt, decideReceiptRequest, documentDispatches,
+    listReceiptRequests, requestReceipt, decideReceiptRequest, decideManyReceiptRequests, documentDispatches,
     listVendors, addVendor, addVendorBill, listVendorBills, approveVendorBill,
     bookVendorBillRoute, payVendorBill, remitTdsRoute,
     listBankAccounts, addBankAccount, importStatement, listBankTransactions, matchBankTransaction, reconcile,

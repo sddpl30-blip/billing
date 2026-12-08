@@ -5225,6 +5225,32 @@ await check('a receipt is added and then reversed, each needing a different pers
   equal((await oTreasurer.get('/api/payments')).body.payments.filter(p => p.instrumentRef === 'REQ-TEST-2').length, 0, 'and posts nothing');
 });
 
+await check('a bulk upload can go to the treasurer as requests, approved all at once, and is not taken twice', async () => {
+  const f1 = oFlat('A-101'); const f2 = oFlat('B-101');
+  const csv = `flat_no,amount,received_on,method,reference\n${'A-101'},1234.50,03/10/2026,NEFT,BULK-T-1\n${'B-101'},2000,04/10/2026,UPI,BULK-T-2\n`;
+  const preview = await oSecretary.post('/api/payments/import', { csv, confirm: false, asRequests: true });
+  equal(preview.status, 200, `checked ${JSON.stringify(preview.body).slice(0, 200)}`);
+  equal(preview.body.problems, 0, 'clean');
+  const sent = await oSecretary.post('/api/payments/import', { csv, confirm: true, asRequests: true, fileName: 'oct.csv' }, { 'Idempotency-Key': 'bulk-req-1' });
+  equal(sent.status, 200, `sent ${JSON.stringify(sent.body).slice(0, 300)}`);
+  equal(sent.body.requested.length, 2, 'two requests');
+  equal(oCount(`SELECT count(*) FROM payments WHERE instrument_ref IN ('BULK-T-1','BULK-T-2');`), 0, 'nothing in the books yet');
+  const again = await oSecretary.post('/api/payments/import', { csv, confirm: false, asRequests: true });
+  equal(again.body.problems, 2, 'the same file again is flagged, line by line');
+  const ids = sent.body.requested.map(r => r.id);
+  const own = await oSecretary.post('/api/receipt-requests/decide-many', { ids, decision: 'approved' });
+  equal(own.status, 403, 'the secretary cannot approve');
+  const done = await oTreasurer.post('/api/receipt-requests/decide-many', { ids, decision: 'approved' });
+  equal(done.status, 200, `approved ${JSON.stringify(done.body).slice(0, 300)}`);
+  equal(done.body.done.length, 2, 'both approved');
+  equal(done.body.remaining, 0, 'none left');
+  equal(oCount(`SELECT count(*) FROM payments WHERE instrument_ref IN ('BULK-T-1','BULK-T-2');`), 2, 'now two receipts');
+  equal(oCount(`SELECT amount FROM payments WHERE instrument_ref = 'BULK-T-1';`), 123450, 'for the amount in the file');
+  const twice = await oTreasurer.post('/api/receipt-requests/decide-many', { ids, decision: 'approved' });
+  equal(twice.body.failed.length, 2, 'deciding again is refused per request');
+  void f1; void f2;
+});
+
 suite('flat contact correction and resending a bill');
 
 await check('an owner\'s e-mail is corrected without a sale, bills go to every address, the audit keeps old and new, and a bill can be sent again', async () => {

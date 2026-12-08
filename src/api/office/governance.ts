@@ -555,6 +555,13 @@ export function decideReceiptRequest(
   return client.post(`/api/receipt-requests/${encodeURIComponent(id)}/decide`, { decision, ...(note === undefined ? {} : { note }) });
 }
 
+/** Decides many requests in one batch; call again with `remainingIds` while `remaining` > 0. */
+export function decideManyReceiptRequests(
+  client: ApiClient, ids: readonly string[], decision: 'approved' | 'rejected', note?: string,
+): Promise<{ done: Array<{ id: string; note: string }>; failed: Array<{ id: string; why: string }>; remaining: number; remainingIds: string[] }> {
+  return client.post('/api/receipt-requests/decide-many', { ids, decision, ...(note === undefined ? {} : { note }) });
+}
+
 // --- contact corrections and resending a bill ----------------------------------
 
 /** Corrects the current owner's e-mail address(es) and phone. Not a sale; nothing else moves. */

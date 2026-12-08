@@ -2,10 +2,11 @@ import { useState } from 'react';
 import { formatRupees } from '../../../accounting/money';
 import { listReceipts } from '../../../api/office/bank';
 import {
-  decideReceiptRequest, listFlats, listReceiptRequests, requestReceipt,
+  decideReceiptRequest, decideManyReceiptRequests, listFlats, listReceiptRequests, requestReceipt,
   type ReceiptRequest,
 } from '../../../api/office/governance';
 import type { OfficeContext } from '../types';
+import { BulkPaymentsUpload } from '../../BulkPaymentsUpload';
 import { Badge, Button, Card, FormDialog, LoadState, inputClass, labelClass, todayInIndia, useLoad, useWrite } from './ui';
 
 const METHODS = ['upi', 'neft', 'imps', 'cheque', 'cash', 'nach', 'card'] as const;
@@ -64,9 +65,36 @@ export function ReceiptsSection({ ctx }: { ctx: OfficeContext }) {
         </p>
       )}
 
+      {mayPrepare && requests.data?.available === true && (
+        <BulkPaymentsUpload client={ctx.client} toast={ctx.toast}
+          onRecorded={async () => { await Promise.all([requests.refresh(), receipts.refresh()]); }} />
+      )}
+
       {open.length > 0 && (
         <div className="space-y-2">
-          <h4 className={labelClass}>Waiting for a decision</h4>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className={labelClass}>Waiting for a decision ({open.length})</h4>
+            {mayDecide && open.length > 1 && (
+              <Button tone="primary" disabled={busy !== null} onClick={() => {
+                const ids = open.map(r => r.id);
+                const total = open.reduce((s, r) => s + (r.amountPaise ?? 0), 0);
+                if (!window.confirm(`Approve all ${ids.length} waiting requests (${formatRupees(total, { paise: true })})? Each is posted to the books. Requests you prepared yourself are skipped.`)) return;
+                void run('approve-all', async () => {
+                  let left = ids; let done = 0; const failed: string[] = [];
+                  while (left.length > 0) {
+                    const r = await decideManyReceiptRequests(ctx.client, left, 'approved');
+                    done += r.done.length; failed.push(...r.failed.map(f => f.why));
+                    if (r.remainingIds.length >= left.length) break;
+                    left = r.remainingIds;
+                  }
+                  return { done, failed };
+                }, r => {
+                  const x = r as { done: number; failed: string[] };
+                  return `${x.done} approved.${x.failed.length > 0 ? ` ${x.failed.length} not: ${[...new Set(x.failed)].slice(0, 3).join(' / ')}` : ''}`;
+                });
+              }}>Approve all {open.length}</Button>
+            )}
+          </div>
           <ul className="divide-y divide-[var(--mv-border)]">
             {open.map(r => (
               <li key={r.id} className="py-2 flex flex-col sm:flex-row sm:items-center gap-2">
