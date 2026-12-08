@@ -43,7 +43,7 @@ import { emailTaxInvoice, topNoteText } from './taxInvoiceMail';
 import { issueForPeriod, issueTaxInvoice } from './taxInvoiceIssue';
 import { reissueCandidates, reissueMapping, reissueOne, reissueSample } from './reissue';
 import { payLink } from './residentPay';
-import { DEFAULT_QUICK_MESSAGES, composeHtml, composeText } from './emailCompose';
+import { DEFAULT_QUICK_MESSAGES, composeHtml, composeText, dottedDate, finalNote } from './emailCompose';
 import { alignDueDatesOnRelease, listDocuments, migrationApplied, runBilling } from './billing';
 import { cancellationCreditNote, generateDocument } from './documents';
 import { allocateNumber, lockFlatBalance } from './series';
@@ -955,6 +955,14 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         });
       }
 
+      // The office's message, with [invoice no.] and [date] (the last time this bill was e-mailed) filled in.
+      const lastSent = (await tx.query<{ at: string }>(
+        `SELECT (attempted_at AT TIME ZONE 'Asia/Kolkata')::date::text AS at FROM dispatch_attempts
+          WHERE document_id = $1 AND delivered ORDER BY attempted_at DESC LIMIT 1`,
+        [ctx.params.id],
+      )).rows[0]?.at ?? null;
+      const top = finalNote(input.note, { invoiceNo: doc.proforma_no, date: lastSent === null ? null : dottedDate(lastSent) });
+
       let delivered = false;
       let channel = input.channel;
       let providerId: string | null = null;
@@ -982,7 +990,6 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
             });
             const dueText = doc.due_on;
             const link = payLink(deps.config.allowedOrigin, ctx.params.id);
-            const top = topNoteText(input.note);
             const body =
               `Dear member,\n\nPlease find attached proforma invoice ${doc.proforma_no} for unit ` +
               `${doc.flat_no}, maintenance for ${doc.period}.\n` +
@@ -1031,7 +1038,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         detail: {
           channel, delivered, failure, ...(aligned === null ? {} : { dueOn: aligned.dueOn, openingDueMoved: aligned.openingMoved }),
           // The office's message on the e-mail, kept with the log.
-          ...(channel === 'email' && topNoteText(input.note) !== '' ? { topNote: topNoteText(input.note) } : {}),
+          ...(channel === 'email' && top !== '' ? { topNote: top } : {}),
         },
         requestId: ctx.requestId,
       });
@@ -1176,6 +1183,13 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
 
   // --- a month's tax invoices: look, generate for everyone, send --------------
 
+  /**
+   * How long one batch request may work before it stops and says how many are
+   * left: well inside the platform's 60 s limit, so a long month never ends in
+   * a timeout ("Something went wrong"). The screens call again until none are left.
+   */
+  const BATCH_BUDGET_MS = 35_000;
+
   const periodOf = (raw: string): string => {
     const period = canonicalPeriod(raw);
     if (period === null) throw badRequest(`"${raw}" is not a period such as "Oct 2026".`);
@@ -1252,6 +1266,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     const result = await issueForPeriod(pool, {
       societyId: principal.societyId, period, on: input.on ?? isoDateInIndia(),
       postedBy: principal.userId, postedByLabel: principal.email, requestId: ctx.requestId,
+      deadline: Date.now() + BATCH_BUDGET_MS,
     });
     return ok(result);
   });
@@ -1280,7 +1295,9 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     }
     const batch = pending.rows.slice(0, input.limit ?? 25);
     const results: Array<{ documentId: string; outcome: string; note: string }> = [];
+    const stopAt = Date.now() + BATCH_BUDGET_MS;
     for (const row of batch) {
+      if (Date.now() > stopAt) break;
       const mailed = await emailTaxInvoice(pool, deps.email, {
         societyId: principal.societyId, documentId: row.id, userId: principal.userId,
         userLabel: principal.email, requestId: ctx.requestId, today: isoDateInIndia(), topNote: input.note ?? null,
@@ -1367,7 +1384,9 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     const ready = plan.candidates.filter(c => c.blocked === null);
     const batch = ready.slice(0, input.limit ?? 20);
     const results: Array<{ flatNo: string; oldNo: string; ok: boolean; newNo?: string; error?: string }> = [];
+    const stopAt = Date.now() + BATCH_BUDGET_MS;
     for (const c of batch) {
+      if (Date.now() > stopAt) break;
       try {
         const done = await pool.transaction(tx => reissueOne(tx, {
           societyId: principal.societyId, documentId: c.documentId, on, reason: input.reason.trim(),
@@ -1379,7 +1398,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       }
     }
     const reissued = results.filter(r => r.ok).length;
-    return ok({ reissued, failed: results.length - reissued, remaining: ready.length - batch.length, results });
+    return ok({ reissued, failed: results.length - reissued, remaining: ready.length - results.length, results });
   });
 
   const reissueMap = route('GET', '/api/billing/periods/:period/reissue/mapping', async (ctx) => {

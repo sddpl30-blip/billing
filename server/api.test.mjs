@@ -5976,6 +5976,68 @@ await check('saved quick messages: the default until the office saves its own; n
   matches(shown.body.email.text, /^Corrected date\n-{40}\n\nOff on Sunday\./, 'and the plain text starts with it');
 });
 
+suite('the monthly cycle');
+
+await check('switched on, the cycle drafts the month on the 1st, reminds the approvers once a day, and releases what the treasurer approves', async () => {
+  const { advanceCycle, sendCycleReminder } = await import('../.server-build/server/src/monthlyCycle.js');
+  const { finalNote } = await import('../.server-build/server/src/emailCompose.js');
+  // A month nobody has billed yet in this database (the suite can run twice on one DB).
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  let year = 2031; let month = 0;
+  while (psql(`SELECT count(*) FROM billing_documents WHERE society_id = '${fixture.societyId}' AND period = '${MON[month]} ${year}';`).out !== '0') {
+    month += 1; if (month === 12) { month = 0; year += 1; }
+  }
+  const period = `${MON[month]} ${year}`;
+  const firstDay = `${year}-${String(month + 1).padStart(2, '0')}-01`;
+
+  equal((await manager.put('/api/cycle/settings', { on: true, startFrom: period })).status, 403, 'only settings.manage switches it');
+  const on = await secretary.put('/api/cycle/settings', { on: true, startFrom: period.toLowerCase() });
+  equal(on.status, 200, 'the secretary switches it on');
+  equal(on.body.startFrom, period, 'the month, written the usual way');
+
+  const log = { info() {}, warn() {}, error() {}, debug() {} };
+  const sent = [];
+  const fake = { name: 'fake', delivers: true, async send(m) { sent.push(m); return { provider: 'fake', providerMessageId: String(sent.length) }; } };
+  const pool = new PgPool(connectionFromEnv(process.env));
+  try {
+    const first = await advanceCycle({ pool, email: fake, log }, fixture.societyId, { today: firstDay, deadline: Date.now() + 30_000, requestId: 'cycle-1', actorLabel: 'test' });
+    truthy(first.drafted.created > 0, `the month's bills are drafted (${first.drafted.created}; ${first.drafted.note})`);
+    const again = await advanceCycle({ pool, email: fake, log }, fixture.societyId, { today: firstDay, deadline: Date.now() + 30_000, requestId: 'cycle-2', actorLabel: 'test' });
+    equal(again.drafted.created, 0, 'only once');
+
+    const state = await treasurer.get(`/api/cycle/status?period=${encodeURIComponent(period)}`);
+    equal(state.status, 200, 'the treasurer sees the month');
+    equal(state.body.counts.draft, first.drafted.created, 'all drafts, waiting for approval');
+    equal(state.body.auto.on, true, 'the cycle is on');
+    truthy(state.body.todo.some(t => t.includes(`for ${period}`)), 'the to-do names the approval');
+
+    const reminded = await sendCycleReminder({ pool, email: fake }, fixture.societyId, { today: firstDay, origin: 'https://portal.example' });
+    equal(reminded.sent, true, 'the approvers are reminded');
+    truthy(reminded.to.length > 0 && sent.at(-1).text.includes(`approve ${first.drafted.created} bill(s) for ${period}`), 'naming what to approve');
+    equal((await sendCycleReminder({ pool, email: fake }, fixture.societyId, { today: firstDay, origin: 'https://portal.example' })).sent, false, 'at most once a day');
+
+    // The secretary drafted (maker); the treasurer approves one, and the cycle releases it.
+    equal((await secretary.post(`/api/billing/documents/${state.body.draftIds[0]}/approve`, { on: firstDay })).status, 403, 'not the maker');
+    equal((await treasurer.post(`/api/billing/documents/${state.body.draftIds[0]}/approve`, { on: firstDay })).status, 200, 'the treasurer approves');
+    const moved = await treasurer.post('/api/cycle/advance', {});
+    equal(moved.status, 200, 'next step now');
+    truthy(moved.body.released >= 1, 'the approved bill is released');
+    equal(psql(`SELECT state FROM billing_documents WHERE id = '${state.body.draftIds[0]}';`).out, 'released', 'released');
+
+    const problems = await secretary.get('/api/cycle/email-problems');
+    equal(problems.status, 200, 'the e-mail problems list');
+  } finally {
+    await secretary.put('/api/cycle/settings', { on: false });
+    await pool.end();
+  }
+  equal((await treasurer.post('/api/cycle/advance', {})).status, 409, 'switched off: nothing runs');
+
+  // A message whose [date] or [invoice no.] cannot be known never shows the brackets.
+  equal(finalNote('Please ignore the previous e-mail sent on [date] for [invoice no.]; it had a wrong address.'),
+    'Please ignore the previous e-mail sent; it had a wrong address.', 'unknown placeholders are dropped with their phrase');
+  equal(finalNote('Ignore the mail for [invoice no.] of [date].', { invoiceNo: 'MV/1', date: '01.11.2026' }), 'Ignore the mail for MV/1 of 01.11.2026.', 'known ones are filled');
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {

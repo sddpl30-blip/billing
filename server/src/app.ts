@@ -21,6 +21,7 @@ import { createSetupRoutes } from './routesSetup';
 import { createNoticeRoutes } from './routesNotices';
 import { createEditRoutes } from './routesEdit';
 import { createScheduleRoutes } from './routesSchedule';
+import { createCycleRoutes } from './routesCycle';
 import { createPayRoutes } from './routesPay';
 import { createGoogleRoutes } from './routesGoogle';
 import { createOnboardingRoutes } from './routesOnboarding';
@@ -103,6 +104,7 @@ export function buildApp(
     ...createNoticeRoutes({ pool, email }),
     ...createEditRoutes({ pool }),
     ...createScheduleRoutes({ pool }),
+    ...createCycleRoutes({ pool, email, log }),
     ...createPayRoutes({ pool, config }),
     ...createGoogleRoutes({ config, log, auth }),
   ];

@@ -108,6 +108,7 @@ export const SETTING_KEYS = {
   REMINDER_DAYS: 'billing.reminderDaysBefore',
   TAX_IDENTITY_CONFIRMED: 'billing.taxIdentityConfirmed',
   QUICK_MESSAGES: 'email.quickMessages',
+  AUTO_CYCLE: 'billing.autoCycle',
 } as const;
 
 /**

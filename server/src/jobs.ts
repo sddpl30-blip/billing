@@ -117,8 +117,11 @@ const dueDateConversion: Handler = async (job, ctx) => {
       WHERE society_id = $1
         AND state IN ('approved','released')
         AND due_on <= $2::date
-      ORDER BY due_on, proforma_no`,
-    [societyId, on],
+        AND ($4 = '' OR period = $4)
+      ORDER BY due_on, proforma_no
+      LIMIT $3`,
+    [societyId, on, typeof job.payload.limit === 'number' ? job.payload.limit : 100000,
+      typeof job.payload.period === 'string' ? job.payload.period : ''],
   );
 
   const converted: string[] = [];
@@ -323,6 +326,116 @@ export async function sendQueuedEmails(
  * transaction as the release and then sent straight away by the dispatcher,
  * so a release and its notice cannot drift apart.
  */
+/**
+ * Releases a period's approved proformas, at most `limit` of them, and queues
+ * their e-mails. Runs in the caller's transaction; the scheduled release does
+ * the whole month, the monthly cycle a small batch at a time.
+ */
+export async function releaseApproved(
+  tx: Queryable,
+  input: { societyId: string; period: string; requestedBy: string | null; now: string; limit?: number; label?: string },
+): Promise<{ released: number; withoutAnAddress: string[]; draftsLeft: number }> {
+  const { societyId, period, requestedBy, now, limit } = input;
+  const documents = await tx.query<{
+    id: string; proforma_no: string; gross: string; due_on: string; flat_no: string;
+    owner_email: string | null; to_user: string | null;
+  }>(
+    `SELECT d.id, d.proforma_no, d.gross::text, d.due_on::text, f.flat_no,
+            ${await ownerMailSql(tx)} AS owner_email, u.id AS to_user
+       FROM billing_documents d
+       JOIN flats f ON f.id = d.flat_id
+       LEFT JOIN flat_ownership fo
+              ON fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL
+       LEFT JOIN owners o ON o.id = fo.owner_id
+       LEFT JOIN users u ON u.owner_id = o.id AND u.is_active
+      WHERE d.society_id = $1 AND d.period = $2 AND d.state = 'approved'
+      ORDER BY f.flat_no
+      LIMIT $3
+      FOR UPDATE OF d`,
+    [societyId, period, limit ?? 100000],
+  );
+  const drafts = await tx.query<{ n: string }>(
+    `SELECT count(*)::text AS n FROM billing_documents
+      WHERE society_id = $1 AND period = $2 AND state = 'draft'`,
+    [societyId, period],
+  );
+
+  const withoutAnAddress: string[] = [];
+  for (const document of documents.rows) {
+    await tx.query(`UPDATE billing_documents SET state = 'released' WHERE id = $1`, [document.id]);
+    await alignDueDatesOnRelease(tx, { societyId, documentId: document.id, releasedOn: now });
+    // The copy that goes out, drawn now from the books and the profile as
+    // they stand, and kept as the issued copy for any reprint.
+    await generateDocument(tx, {
+      societyId, kind: 'proforma', documentId: document.id, asAt: now, reprint: false,
+    });
+    if (document.owner_email === null) {
+      withoutAnAddress.push(document.flat_no);
+      await tx.query(
+        `INSERT INTO dispatch_attempts (document_id, by_user, channel, delivered, failure, note)
+         VALUES ($1, $2, 'in-app', false, 'no-recipient',
+                 'Released by the scheduled send. No current owner email on record, so nothing was emailed.')`,
+        [document.id, requestedBy],
+      );
+      continue;
+    }
+    await tx.query(
+      `INSERT INTO dispatch_attempts (document_id, by_user, channel, delivered, note)
+       VALUES ($1, $2, 'email', false,
+               'Released by the scheduled send and queued for email; the notifications log records delivery.')`,
+      [document.id, requestedBy],
+    );
+    await tx.query(
+      `INSERT INTO notifications
+         (society_id, channel, template, to_user, to_address, subject, payload)
+       VALUES ($1, 'email', 'invoice-issued', $2, $3, $4, $5::jsonb)`,
+      [
+        societyId, document.to_user, document.owner_email,
+        `Maintenance bill ${document.proforma_no} — flat ${document.flat_no}, ${period}`,
+        JSON.stringify({
+          documentId: document.id,
+          kind: 'proforma',
+          flatNo: document.flat_no,
+          reference: document.proforma_no,
+          period,
+          dueOn: document.due_on,
+          grossPaise: Number(document.gross),
+          text:
+            `Flat ${document.flat_no} — ${period}\n` +
+            `Proforma: ${document.proforma_no}\n` +
+            `Amount: INR ${(Number(document.gross) / 100).toFixed(2)}\n` +
+            `Due: ${document.due_on}\n` +
+            (process.env.ALLOWED_ORIGIN === undefined || process.env.ALLOWED_ORIGIN.trim() === ''
+              ? ''
+              : `Pay online (UPI, amount filled in): ${payLink(process.env.ALLOWED_ORIGIN, document.id)}\n`) +
+            '\nThe proforma invoice is attached. A tax invoice is issued when you pay, or on the due date.\n',
+        }),
+      ],
+    );
+  }
+
+  await audit(tx, {
+    societyId,
+    actorUser: requestedBy,
+    actorLabel: input.label ?? 'scheduled release',
+    action: 'billing.release',
+    subjectTable: 'billing_documents',
+    subjectId: period,
+    detail: {
+      scheduled: true,
+      released: documents.rows.length,
+      withoutAnAddress: withoutAnAddress.length,
+      draftsLeft: Number(drafts.rows[0]?.n ?? '0'),
+    },
+  });
+
+  return {
+    released: documents.rows.length,
+    withoutAnAddress,
+    draftsLeft: Number(drafts.rows[0]?.n ?? '0'),
+  };
+}
+
 const scheduledRelease: Handler = async (job, ctx) => {
   const societyId = job.societyId;
   if (societyId === null) throw new Error('a release job must name a society');
@@ -330,105 +443,7 @@ const scheduledRelease: Handler = async (job, ctx) => {
   const requestedBy = typeof job.payload.requestedBy === 'string' ? job.payload.requestedBy : null;
   if (typeof period !== 'string') throw new Error('this job needs payload.period');
 
-  const released = await ctx.pool.transaction(async (tx) => {
-    const documents = await tx.query<{
-      id: string; proforma_no: string; gross: string; due_on: string; flat_no: string;
-      owner_email: string | null; to_user: string | null;
-    }>(
-      `SELECT d.id, d.proforma_no, d.gross::text, d.due_on::text, f.flat_no,
-              ${await ownerMailSql(tx)} AS owner_email, u.id AS to_user
-         FROM billing_documents d
-         JOIN flats f ON f.id = d.flat_id
-         LEFT JOIN flat_ownership fo
-                ON fo.flat_id = d.flat_id AND fo.role = 'owner' AND fo.held_until IS NULL
-         LEFT JOIN owners o ON o.id = fo.owner_id
-         LEFT JOIN users u ON u.owner_id = o.id AND u.is_active
-        WHERE d.society_id = $1 AND d.period = $2 AND d.state = 'approved'
-        ORDER BY f.flat_no
-        FOR UPDATE OF d`,
-      [societyId, period],
-    );
-    const drafts = await tx.query<{ n: string }>(
-      `SELECT count(*)::text AS n FROM billing_documents
-        WHERE society_id = $1 AND period = $2 AND state = 'draft'`,
-      [societyId, period],
-    );
-
-    const withoutAnAddress: string[] = [];
-    for (const document of documents.rows) {
-      await tx.query(`UPDATE billing_documents SET state = 'released' WHERE id = $1`, [document.id]);
-      await alignDueDatesOnRelease(tx, { societyId, documentId: document.id, releasedOn: ctx.now() });
-      // The copy that goes out, drawn now from the books and the profile as
-      // they stand, and kept as the issued copy for any reprint.
-      await generateDocument(tx, {
-        societyId, kind: 'proforma', documentId: document.id, asAt: ctx.now(), reprint: false,
-      });
-      if (document.owner_email === null) {
-        withoutAnAddress.push(document.flat_no);
-        await tx.query(
-          `INSERT INTO dispatch_attempts (document_id, by_user, channel, delivered, failure, note)
-           VALUES ($1, $2, 'in-app', false, 'no-recipient',
-                   'Released by the scheduled send. No current owner email on record, so nothing was emailed.')`,
-          [document.id, requestedBy],
-        );
-        continue;
-      }
-      await tx.query(
-        `INSERT INTO dispatch_attempts (document_id, by_user, channel, delivered, note)
-         VALUES ($1, $2, 'email', false,
-                 'Released by the scheduled send and queued for email; the notifications log records delivery.')`,
-        [document.id, requestedBy],
-      );
-      await tx.query(
-        `INSERT INTO notifications
-           (society_id, channel, template, to_user, to_address, subject, payload)
-         VALUES ($1, 'email', 'invoice-issued', $2, $3, $4, $5::jsonb)`,
-        [
-          societyId, document.to_user, document.owner_email,
-          `Maintenance bill ${document.proforma_no} — flat ${document.flat_no}, ${period}`,
-          JSON.stringify({
-            documentId: document.id,
-            kind: 'proforma',
-            flatNo: document.flat_no,
-            reference: document.proforma_no,
-            period,
-            dueOn: document.due_on,
-            grossPaise: Number(document.gross),
-            text:
-              `Flat ${document.flat_no} — ${period}\n` +
-              `Proforma: ${document.proforma_no}\n` +
-              `Amount: INR ${(Number(document.gross) / 100).toFixed(2)}\n` +
-              `Due: ${document.due_on}\n` +
-              (process.env.ALLOWED_ORIGIN === undefined || process.env.ALLOWED_ORIGIN.trim() === ''
-                ? ''
-                : `Pay online (UPI, amount filled in): ${payLink(process.env.ALLOWED_ORIGIN, document.id)}\n`) +
-              '\nThe proforma invoice is attached. A tax invoice is issued when you pay, or on the due date.\n',
-          }),
-        ],
-      );
-    }
-
-    await audit(tx, {
-      societyId,
-      actorUser: requestedBy,
-      actorLabel: 'scheduled release',
-      action: 'billing.release',
-      subjectTable: 'billing_documents',
-      subjectId: period,
-      detail: {
-        scheduled: true,
-        released: documents.rows.length,
-        withoutAnAddress: withoutAnAddress.length,
-        draftsLeft: Number(drafts.rows[0]?.n ?? '0'),
-      },
-    });
-
-    return {
-      released: documents.rows.length,
-      withoutAnAddress,
-      draftsLeft: Number(drafts.rows[0]?.n ?? '0'),
-    };
-  });
+  const released = await ctx.pool.transaction(tx => releaseApproved(tx, { societyId, period, requestedBy, now: ctx.now() }));
 
   // The emails, now rather than at the next dispatch run.
   const dispatched = await notificationDispatch(job, ctx);

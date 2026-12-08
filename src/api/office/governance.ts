@@ -693,7 +693,7 @@ export function listPeriodTaxInvoices(client: ApiClient, period: string): Promis
 }
 
 export function generatePeriodTaxInvoices(client: ApiClient, period: string): Promise<{
-  issued: number; failed: number; alreadyIssued: number;
+  issued: number; failed: number; alreadyIssued: number; remaining?: number;
   results: ReadonlyArray<{ flatNo: string; ok: boolean; taxInvoiceNo?: string; error?: string }>;
 }> {
   return client.post(`/api/billing/periods/${encodeURIComponent(period)}/generate-tax-invoices`, {});
@@ -778,4 +778,59 @@ export interface EmailPreview {
 export function previewPeriodTaxInvoiceEmail(client: ApiClient, period: string, topNote?: string): Promise<EmailPreview & { documentId: string }> {
   return client.post(`/api/billing/periods/${encodeURIComponent(period)}/send-tax-invoices/preview`,
     topNote === undefined || topNote.trim() === '' ? {} : { note: topNote.trim() });
+}
+
+// --- this month: the monthly cycle ----------------------------------------------
+
+export interface CycleStatus {
+  readonly period: string;
+  readonly today: string;
+  readonly auto: { readonly on: boolean; readonly startFrom: string | null; readonly maker: string | null; readonly since: string | null };
+  readonly counts: {
+    readonly total: number; readonly draft: number; readonly approved: number; readonly released: number;
+    readonly taxInvoice: number; readonly cancelled: number; readonly proformaEmailed: number;
+    readonly taxInvoiceEmailed: number; readonly taxInvoiceUnsent: number; readonly problems: number;
+  };
+  readonly dueOn: string | null;
+  readonly people: { readonly maker: string | null; readonly approver: string | null };
+  readonly draftIds: readonly string[];
+  readonly checks: { readonly emailDelivers: boolean; readonly emailProvider: string; readonly taxIdentityConfirmed: boolean; readonly gstSignedOff: boolean };
+  readonly lastRun: { readonly at: string; readonly detail: Record<string, unknown> | null } | null;
+  readonly lastReminder: { readonly at: string; readonly detail: { to?: string[]; lines?: string[] } | null } | null;
+  readonly todo: readonly string[];
+}
+
+export function cycleStatus(client: ApiClient, period?: string): Promise<CycleStatus> {
+  return client.get(`/api/cycle/status?period=${encodeURIComponent(period ?? '')}`);
+}
+
+export interface CycleResult {
+  readonly period: string; readonly released: number; readonly converted: number; readonly moreToDo: boolean;
+  readonly drafted: { readonly created: number; readonly note: string | null };
+  readonly proformaEmails: { readonly sent: number; readonly failed: number };
+  readonly notConverted: ReadonlyArray<{ readonly proformaNo: string; readonly why: string }>;
+  readonly taxInvoicesIssued: number;
+  readonly taxInvoiceEmails: { readonly sent: number; readonly notSent: number; readonly held: boolean };
+}
+
+export function advanceCycle(client: ApiClient): Promise<CycleResult> {
+  return client.post('/api/cycle/advance', {});
+}
+
+export function setAutoCycle(client: ApiClient, on: boolean, startFrom?: string): Promise<{ on: boolean; startFrom: string | null; maker: string }> {
+  return client.put('/api/cycle/settings', startFrom === undefined ? { on } : { on, startFrom });
+}
+
+export interface EmailProblem {
+  readonly documentId: string; readonly flatId: string; readonly flatNo: string; readonly owner: string | null;
+  readonly emails: string | null; readonly kind: 'proforma' | 'tax-invoice'; readonly reference: string;
+  readonly period: string; readonly failure: string; readonly note: string; readonly at: string;
+}
+
+export function listEmailProblems(client: ApiClient): Promise<{ problems: EmailProblem[] }> {
+  return client.get('/api/cycle/email-problems');
+}
+
+export function approveBill(client: ApiClient, documentId: string, on: string): Promise<unknown> {
+  return client.post(`/api/billing/documents/${encodeURIComponent(documentId)}/approve`, { on });
 }
