@@ -181,8 +181,10 @@ export function LoadState({ loaded, empty, isEmpty }: {
 }
 
 /** A form in the shared Dialog: a title, the fields, Cancel and a submit. */
-export function FormDialog({ id, title, intro, submitLabel, busy, onClose, onSubmit, children }: {
+export function FormDialog({ id, title, intro, submitLabel, busy, onClose, onSubmit, children, error }: {
   id: string;
+  /** The server's refusal, shown inside the dialog (a toast can sit behind it). */
+  error?: string | null;
   title: string;
   intro?: React.ReactNode;
   submitLabel: string;
@@ -214,6 +216,9 @@ export function FormDialog({ id, title, intro, submitLabel, busy, onClose, onSub
         </div>
         {intro !== undefined && <div className="text-xs text-[var(--mv-muted)] leading-relaxed">{intro}</div>}
         {children}
+        {error !== undefined && error !== null && (
+          <p role="alert" className="text-xs text-red-800 bg-red-50 border border-red-300 rounded-lg p-2 break-words">{error}</p>
+        )}
         <div className="flex justify-end gap-2 pt-2">
           <Button onClick={onClose}>Cancel</Button>
           <Button tone="primary" type="submit" disabled={busy}>{busy ? 'Working…' : submitLabel}</Button>

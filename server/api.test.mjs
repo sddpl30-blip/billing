@@ -5241,6 +5241,26 @@ await check('an owner\'s e-mail is corrected without a sale, bills go to every a
   equal((await oManager.post(`/api/flats/${flat.id}/contact`, { emails: oldEmail })).status, 200, 'restored');
   equal((await oManager.get('/api/flats')).body.flats.find(f => f.id === flat.id).ownerEmails, oldEmail, 'one address again');
 
+  // One owner, several flats: the address of another owner record, confirmed as the same owner, links the flat to it.
+  const otherAddress = ownerOf(other);
+  const flatOwnerId = psql(`SELECT owner_id FROM flat_ownership WHERE flat_id = '${flat.id}' AND role = 'owner' AND held_until IS NULL;`).out;
+  const otherOwnerId = psql(`SELECT owner_id FROM flat_ownership WHERE flat_id = '${other.id}' AND role = 'owner' AND held_until IS NULL;`).out;
+  const logins = psql(`SELECT string_agg(id::text, ',') FROM users WHERE owner_id = '${flatOwnerId}';`).out;
+  const refused = await oManager.post(`/api/flats/${flat.id}/contact`, { emails: otherAddress });
+  matches(refused.body.message, /already the primary address of another owner: .+link flat B-101 to that owner/, 'the refusal names the owner and offers the link');
+  const linked = await oManager.post(`/api/flats/${flat.id}/contact`, { emails: `${otherAddress}, extra.for.b101@example.invalid`, linkToExisting: true, reason: 'same owner' });
+  equal(linked.status, 200, `linked ${JSON.stringify(linked.body).slice(0, 200)}`);
+  equal(psql(`SELECT owner_id FROM flat_ownership WHERE flat_id = '${flat.id}' AND role = 'owner' AND held_until IS NULL;`).out, otherOwnerId, 'the flat now belongs to that owner record');
+  const both = (await oManager.get('/api/flats')).body.flats.filter(f => f.id === flat.id || f.id === other.id).map(f => f.ownerEmails.split(', ')[0]);
+  equal(both.join(' '), `${otherAddress} ${otherAddress}`, 'both flats show the one address');
+  equal(tenure(), tenureBefore, 'no sale: the tenure count is unchanged');
+  equal(entries(), entriesBefore, 'no ledger entry');
+  matches(psql(`SELECT detail::text FROM audit_log WHERE society_id = '${oFixture.societyId}' AND action = 'owner.link' ORDER BY id DESC LIMIT 1;`).out, /B-101/, 'audited');
+  // Undone by hand, so the tests that follow see the fixture as it was.
+  psql(`UPDATE flat_ownership SET owner_id = '${flatOwnerId}' WHERE flat_id = '${flat.id}' AND role = 'owner' AND held_until IS NULL;
+        UPDATE owners SET extra_emails = NULL WHERE id = '${otherOwnerId}';
+        ${logins === '' ? '' : `UPDATE users SET owner_id = '${flatOwnerId}' WHERE id IN ('${logins.split(',').join("','")}');`}`);
+
   // The block-list route: in tests the e-mail provider is local-dev, which cannot say.
   const bl = await oManager.get('/api/notifications/blocked');
   equal(bl.status, 200, 'the block-list status is readable by those who manage members');

@@ -559,7 +559,7 @@ export function decideReceiptRequest(
 
 /** Corrects the current owner's e-mail address(es) and phone. Not a sale; nothing else moves. */
 export function editContact(
-  client: ApiClient, flatId: string, input: { emails?: string; phone?: string; gstin?: string; reason?: string },
+  client: ApiClient, flatId: string, input: { emails?: string; phone?: string; gstin?: string; reason?: string; linkToExisting?: boolean },
 ): Promise<{ flat: string; note: string }> {
   return client.post(`/api/flats/${encodeURIComponent(flatId)}/contact`, input);
 }
