@@ -19,6 +19,7 @@ export function FlatsSection({ ctx }: { ctx: OfficeContext }) {
   const [importing, setImporting] = useState(false);
   const [changing, setChanging] = useState<FlatRow | null>(null);
   const [contact, setContact] = useState<FlatRow | null>(null);
+  const [contactError, setContactError] = useState<string | null>(null);
   const [resending, setResending] = useState<FlatRow | null>(null);
   const [filter, setFilter] = useState('');
   const list = (flats.data ?? []).filter(f => {
@@ -107,7 +108,7 @@ export function FlatsSection({ ctx }: { ctx: OfficeContext }) {
               </td>
               <td className={`${cellClass} text-right whitespace-nowrap`}>
                 <div className="flex flex-wrap gap-1 justify-end">
-                  {f.owner !== null && <Button onClick={() => setContact(f)} aria-label={`Edit contact of ${f.flatNo}`}>Edit contact</Button>}
+                  {f.owner !== null && <Button onClick={() => { setContactError(null); setContact(f); }} aria-label={`Edit contact of ${f.flatNo}`}>Edit contact</Button>}
                   {f.owner !== null && ctx.can('billing.release') && <Button onClick={() => setResending(f)} aria-label={`Resend bill of ${f.flatNo}`}>Resend bill</Button>}
                   <Button onClick={() => setChanging(f)} aria-label={`Change owner of ${f.flatNo}`}>Change owner</Button>
                 </div>
@@ -142,8 +143,10 @@ export function FlatsSection({ ctx }: { ctx: OfficeContext }) {
         <ContactDialog
           flat={contact}
           busy={busy === 'contact'}
-          onClose={() => setContact(null)}
+          error={contactError}
+          onClose={() => { setContact(null); setContactError(null); }}
           onSubmit={async input => {
+            setContactError(null);
             const done = await run('contact', () => editContact(ctx.client, contact.id, input).catch(async (err: unknown) => {
               // The address is another owner record's: offer "same owner, several flats".
               const message = refusalOf(err);
@@ -151,6 +154,10 @@ export function FlatsSection({ ctx }: { ctx: OfficeContext }) {
                 window.confirm(`${message}\n\nOK = same person or company: link flat ${contact.flatNo} to that owner. Its future bills carry that owner's name and GSTIN.\nCancel = change nothing.`)) {
                 return editContact(ctx.client, contact.id, { ...input, linkToExisting: true });
               }
+              throw err;
+            }).catch((err: unknown) => {
+              // Shown in the dialog, where the person is looking, as well as in the toast.
+              setContactError(refusalOf(err));
               throw err;
             }), r => (r as { note: string }).note);
             if (done) setContact(null);
@@ -317,8 +324,8 @@ function OwnerDialog({ flat, busy, onClose, onSubmit }: {
 }
 
 /** Fixes a typo in how to reach the owner. It is not a sale or a move, and nothing else changes. */
-function ContactDialog({ flat, busy, onClose, onSubmit }: {
-  flat: FlatRow; busy: boolean; onClose: () => void;
+function ContactDialog({ flat, busy, error, onClose, onSubmit }: {
+  flat: FlatRow; busy: boolean; error: string | null; onClose: () => void;
   onSubmit: (input: { emails: string; phone: string; gstin: string; reason?: string }) => void;
 }) {
   const [emails, setEmails] = useState(flat.ownerEmails ?? '');
@@ -327,7 +334,7 @@ function ContactDialog({ flat, busy, onClose, onSubmit }: {
   const [reason, setReason] = useState('');
   return (
     <FormDialog
-      id="gov-edit-contact" title={`Edit contact: flat ${flat.flatNo}`} submitLabel="Save contact" busy={busy}
+      id="gov-edit-contact" title={`Edit contact: flat ${flat.flatNo}`} submitLabel="Save contact" busy={busy} error={error}
       intro={`For ${flat.owner ?? 'the owner'} (to change the name, use Corrections). This corrects the details only: no change of ownership, no ledger entry. The old and new values are written to the audit trail.`}
       onClose={onClose}
       onSubmit={() => onSubmit({ emails: emails.trim(), phone: phone.trim(), gstin: gstin.trim(), ...(reason.trim() === '' ? {} : { reason: reason.trim() }) })}
