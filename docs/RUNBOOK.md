@@ -17,6 +17,17 @@ The Secretary and Treasurer run everything below from the portal. The last secti
 
 **Run next step now** does the automatic steps straight away, in batches. Long months never time out ("Something went wrong").
 
+## New in this release
+
+- **Report e-mails:** after every PI, tax invoice, receipt approval or re-issue run, a report with a CSV (flat, owner, document no., amount, e-mail, status, reason) goes out. Flats that were left out are listed too. A month-end summary (billed, received, still owed) goes on the 1st of the next month. To choose who gets them, go to Settings & GST → **Report e-mails**: up to 10 addresses, default `mvra2026@gmail.com`. This month → **E-mail PI report / tax invoice report / month summary** sends one now.
+- **Round off:** Settings & GST → *Round off the bill total* (ceiling, nearest, nearest 50 paise, none), from a month you choose. The **Secretary** saves it and the **Treasurer** approves it. It appears as its own line on the bill; GST does not change.
+- **Tax invoice on the due date:** Settings & GST → on/off. Off means a tax invoice is issued only when payment comes. The Secretary saves it and the Treasurer approves it. Confirm with the CA first.
+- **Bills from a sheet** (Secretary): upload a CSV (flat, month, amount or sq ft). Check the preview, then raise the bills as drafts. The **Treasurer** approves them on This month. One file can hold several months.
+- **Bulk payments** (Secretary): Receipts → upload the bank sheet. Leave "Send to the Treasurer" ticked. The **Treasurer** then presses Approve all.
+- **Arrears check:** upload the committee's dues sheet (for example "Upto Sept 2026") and compare it with the books flat by flat. This only reads; it changes nothing.
+- **Reversed receipts** show as *Reversed on DATE: reason* in the list and on the receipt PDF.
+- **Manager's login e-mail:** Users & roles → **E-mail**. This works for manager, resident and auditor logins only; it never works for the Treasurer or Secretary.
+
 ## Fixing mistakes
 
 - **Wrong address or prefix on issued tax invoices:** fix it in Society profile, or set a new prefix in Settings & GST. Then go to Tax invoices → **Re-issue**:
@@ -34,6 +45,7 @@ The Secretary and Treasurer run everything below from the portal. The last secti
 | Item | Why | How to check it is fine |
 |---|---|---|
 | Database migrations (`docs/neon/0NN-apply.sql`) | Changes the database structure | Health page, `/api/system/database` |
+| Migration 020 (round off), `docs/neon/020-apply.sql`, before this release goes live | Adds the round-off line and account 4070 | Health page shows schema `020_round_off.sql` |
 | Vercel environment variables | Secrets must never pass through the portal | Health page and the This month screen show what is missing |
 | `CRON_SECRET` in Vercel | The 6 am run is refused without it | This month → "Last run" shows a time every morning |
 | E-mail service keys (Brevo) | Secret | This month shows "No e-mail service is set up" if missing |
