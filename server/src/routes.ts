@@ -53,6 +53,7 @@ import {
   ageing, balanceSheet, collectionSummary, gstSummary, incomeAndExpenditure, memberStatement,
   tdsSummary, trialBalance,
 } from './reports';
+import { ROUND_OFF_METHODS } from '../../src/accounting/roundOff';
 import { SETTING_KEYS, conversionMode, gstTreatment, invoicePrefix, quickMessages, readSettings, taxIdentityConfirmed, writeSetting } from './settings';
 import { BULK_PAYMENTS_MAX_BYTES, checkBulkPayments } from './bulkPayments';
 
@@ -607,6 +608,18 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       note: v.text({ max: 500 }).optional(),
     }));
 
+    let value: unknown = input.value;
+    if (ctx.params.key === SETTING_KEYS.ROUND_OFF) {
+      const r = value as { method?: unknown; from?: unknown } | null;
+      if (r === null || typeof r !== 'object' || !ROUND_OFF_METHODS.some(m => m === r.method)
+        || typeof r.from !== 'string' || canonicalPeriod(r.from) === null) {
+        throw badRequest('Round off needs a method (ceiling, nearest, nearest-half or none) and a first month such as "Nov 2026".');
+      }
+      value = { method: r.method, from: canonicalPeriod(r.from) };
+    }
+    if (ctx.params.key === SETTING_KEYS.DUE_DATE_CONVERSION && typeof value !== 'boolean') {
+      throw badRequest('Tax invoice on the due date is on (true) or off (false).');
+    }
     await pool.transaction(async (tx) => {
       // Written without an approval. Approving is a separate call by a
       // different person, which is what keeps "the committee agreed 5%" and
@@ -615,7 +628,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       await writeSetting(tx, {
         societyId: principal.societyId,
         key: ctx.params.key,
-        value: input.value,
+        value: value,
         note: input.note ?? null,
         requestedBy: principal.userId,
       });
@@ -626,11 +639,11 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         action: 'settings.manage',
         subjectTable: 'society_settings',
         subjectId: ctx.params.key,
-        detail: { value: input.value },
+        detail: { value: value },
         requestId: ctx.requestId,
       });
     });
-    return ok({ key: ctx.params.key, value: input.value, approved: false });
+    return ok({ key: ctx.params.key, value: value, approved: false });
   });
 
   const approveSetting = route('POST', '/api/settings/:key/approve', async (ctx) => {

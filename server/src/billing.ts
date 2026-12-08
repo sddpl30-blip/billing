@@ -15,8 +15,8 @@
 
 import type { Queryable } from './pg';
 import { badRequest } from './http';
-import { computeBillTax, computeMaintenance, type BillLine } from './posting';
-import { dueDays, gstTreatment, pendingBillingTerms, sinkingFundPercent } from './settings';
+import { computeBillTax, computeMaintenance, withRoundOff, type BillLine } from './posting';
+import { dueDays, gstTreatment, pendingBillingTerms, roundOffRule, sinkingFundPercent } from './settings';
 import { rateOnDate } from './settings';
 import { percentOf } from '../../src/accounting/money';
 import { allocateNumber } from './series';
@@ -211,6 +211,7 @@ export async function runBilling(
   }
 
   const gst = await gstTreatment(tx, input.societyId);
+  const roundOff = await roundOffRule(tx, input.societyId);
   const sinkingPercent = await sinkingFundPercent(tx, input.societyId);
   const dueOn = addDays(input.issuedOn, await dueDays(tx, input.societyId));
 
@@ -340,6 +341,8 @@ export async function runBilling(
         lines.push({ head: 'sinking', amount: sinking, taxable: gst.sinkingFundTaxable });
       }
     }
+    // The total rounded as the committee approved (billing.roundOff), from its first month on.
+    lines.splice(0, lines.length, ...withRoundOff(lines, gst, roundOff, period));
 
     const net = lines.reduce((sum, l) => sum + l.amount, 0);
     // An estimate on the proforma, and nothing is posted from it. The figure
@@ -601,6 +604,8 @@ export async function recalculateProforma(
     const sinking = percentOf(maintenance, sinkingPercent);
     if (sinking > 0) lines.push({ head: 'sinking', amount: sinking, taxable: gst.sinkingFundTaxable });
   }
+  const rounded = withRoundOff(lines, gst, await roundOffRule(tx, input.societyId), bounds.period);
+  lines.splice(0, lines.length, ...rounded);
   const net = lines.reduce((sum, l) => sum + l.amount, 0);
   const estimatedTax = computeBillTax(lines, gst).total;
 

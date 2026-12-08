@@ -6056,6 +6056,66 @@ await check('switched on, the cycle drafts the month on the 1st, reminds the app
   equal(finalNote('Ignore the mail for [invoice no.] of [date].', { invoiceNo: 'MV/1', date: '01.11.2026' }), 'Ignore the mail for MV/1 of 01.11.2026.', 'known ones are filled');
 });
 
+suite('round off');
+
+await check('an approved round off rounds the bill total from its first month on, as its own line, without moving the GST', async () => {
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  let year = 2033; let month = 0;
+  const used = (m, y) => psql(`SELECT count(*) FROM billing_documents WHERE society_id = '${fixture.societyId}' AND period IN ('${MON[m]} ${y}', '${MON[(m + 1) % 12]} ${m === 11 ? y + 1 : y}');`).out !== '0';
+  while (used(month, year)) { month += 1; if (month === 12) { month = 0; year += 1; } }
+  const before = `${MON[month]} ${year}`;
+  const nextM = (month + 1) % 12; const nextY = month === 11 ? year + 1 : year;
+  const period = `${MON[nextM]} ${nextY}`;
+  const firstDay = `${nextY}-${String(nextM + 1).padStart(2, '0')}-01`;
+  const beforeDay = `${year}-${String(month + 1).padStart(2, '0')}-01`;
+
+  equal((await secretary.put('/api/settings/billing.roundOff', { value: { method: 'up', from: period } })).status, 400, 'an unknown method is refused');
+  equal((await secretary.put('/api/settings/billing.roundOff', { value: { method: 'ceiling', from: period.toLowerCase() } })).status, 200, 'the secretary proposes it');
+  // Not yet approved: nothing is rounded.
+  const pending = await manager.post('/api/billing/run', { period: before, issuedOn: beforeDay });
+  equal(pending.status, 201, `billed ${JSON.stringify(pending.body).slice(0, 200)}`);
+  equal(psql(`SELECT count(*) FROM billing_document_lines l JOIN billing_documents d ON d.id = l.document_id WHERE d.society_id = '${fixture.societyId}' AND d.period = '${before}' AND l.head = 'roundoff';`).out, '0', 'no round off before approval, nor before its month');
+  equal((await secretary.post('/api/settings/billing.roundOff/approve', { on: firstDay })).status, 403, 'the proposer cannot approve it');
+  equal((await treasurer.post('/api/settings/billing.roundOff/approve', { on: firstDay })).status, 200, 'the treasurer approves');
+
+  // One flat with an area that gives paise (2,368 sq ft: ₹12,574.08 at ₹4.50 + 18%), restored after.
+  const odd = psql(`SELECT id || '|' || billing_area_sqft FROM flats WHERE society_id = '${fixture.societyId}' AND billing_area_sqft IS NOT NULL ORDER BY flat_no LIMIT 1;`).out.split('|');
+  psql(`UPDATE flats SET billing_area_sqft = 2368.37 WHERE id = '${odd[0]}';`);
+  let run;
+  try { run = await manager.post('/api/billing/run', { period, issuedOn: firstDay }); }
+  finally { psql(`UPDATE flats SET billing_area_sqft = ${odd[1]} WHERE id = '${odd[0]}';`); }
+  equal(run.status, 201, `billed ${JSON.stringify(run.body).slice(0, 200)}`);
+  const rows = psql(`SELECT d.id || '|' || d.gross || '|' || d.estimated_tax || '|' || COALESCE((SELECT l.amount FROM billing_document_lines l WHERE l.document_id = d.id AND l.head = 'roundoff'), 0)
+      || '|' || (SELECT sum(l.amount) FROM billing_document_lines l WHERE l.document_id = d.id AND l.head <> 'roundoff')
+     FROM billing_documents d WHERE d.society_id = '${fixture.societyId}' AND d.period = '${period}';`).out.split('\n').filter(Boolean)
+    .map(r => r.split('|')).map(([id, gross, tax, round, base]) => ({ id, gross: Number(gross), tax: Number(tax), round: Number(round), base: Number(base) }));
+  truthy(rows.length > 0, 'bills were raised');
+  for (const r of rows) {
+    equal(r.gross % 100, 0, `a whole-rupee total (${r.gross})`);
+    equal(r.gross, r.base + r.tax + r.round, 'the total is charges + GST + round off');
+    truthy(r.round >= 0 && r.round < 100, 'ceiling rounds up by less than a rupee');
+  }
+  const rounded = rows.find(r => r.round > 0);
+  truthy(rounded !== undefined, 'at least one bill needed rounding');
+  equal(psql(`SELECT count(*) FROM billing_documents d WHERE d.society_id = '${fixture.societyId}' AND d.period = '${before}' AND d.gross % 100 <> 0 AND EXISTS (SELECT 1 FROM billing_document_lines l WHERE l.document_id = d.id AND l.head = 'roundoff');`).out, '0', 'the earlier month is untouched');
+
+  // Approve and convert one: the tax invoice keeps the round off, posted to 4070.
+  equal((await treasurer.post(`/api/billing/documents/${rounded.id}/approve`, { on: firstDay })).status, 200, 'approved');
+  const pdfFor = async (id) => Buffer.from(await (await fetch(`${base}/api/billing/documents/${id}/pdf`, {
+    headers: { Cookie: [...treasurer.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+  })).arrayBuffer()).toString('latin1');
+  const paise = (n) => `+0.${String(n).padStart(2, '0')}`;
+  truthy((await pdfFor(rounded.id)).includes('Round off'), 'the PI prints a Round off line');
+  truthy((await pdfFor(rounded.id)).includes(paise(rounded.round)), `with its amount ${paise(rounded.round)}`);
+  const conv = await treasurer.post(`/api/billing/documents/${rounded.id}/convert`, { on: firstDay, because: 'manual' });
+  equal(conv.status, 200, `converted ${JSON.stringify(conv.body).slice(0, 200)}`);
+  equal(Number(psql(`SELECT gross FROM billing_documents WHERE id = '${rounded.id}';`).out), rounded.gross, 'the tax invoice total is the PI total');
+  equal(Number(psql(`SELECT sum(p.credit - p.debit) FROM journal_postings p JOIN billing_documents d ON d.posted_entry_id = p.entry_id WHERE d.id = '${rounded.id}' AND p.account_code = '4070';`).out), rounded.round, 'the round off is posted to 4070');
+  truthy((await pdfFor(rounded.id)).includes('Round off'), 'the tax invoice prints it too');
+
+  await secretary.put('/api/settings/billing.roundOff', { value: { method: 'none', from: period } });
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {

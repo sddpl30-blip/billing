@@ -43,6 +43,10 @@ const KNOWN: Record<string, { label: string; treatment: boolean; help: string }>
     label: 'Reminder before due date (days)', treatment: false,
     help: 'Owners of unpaid bills are e-mailed a reminder, with a Pay online button, this many days before the due date (1 to 15). Each bill is reminded once. Leave unset for no reminders. Takes effect when saved.',
   },
+  'billing.roundOff': {
+    label: 'Round off the bill total', treatment: true,
+    help: 'The bill total (charges + GST) is rounded, from the month you choose: "ceiling" up to the next rupee (₹12,574.08 → ₹12,575), "nearest" to the nearest rupee, "nearest-half" to the nearest 50 paise, "none" not at all. The difference prints as its own "Round off" line; the GST base, CGST and SGST do not change. Bills already raised for earlier months are never changed. Takes effect once a second person approves it.',
+  },
   'billing.dueDateConversion': {
     label: 'Tax invoice on the due date', treatment: true,
     help: 'On (as before): a bill still unpaid on its due date becomes a tax invoice that day. Off: a tax invoice is issued only when the payment comes. Confirm with the CA first. Takes effect once a second person approves it.',
@@ -87,12 +91,20 @@ const CONVERSION_MODE = 'billing.conversionMode';
 const REMINDER_DAYS = 'billing.reminderDaysBefore';
 const TAX_IDENTITY = 'billing.taxIdentityConfirmed';
 const DUE_DATE_CONVERSION = 'billing.dueDateConversion';
+const ROUND_OFF = 'billing.roundOff';
+const ROUND_OFF_LABEL: Record<string, string> = {
+  ceiling: 'up to the next rupee', nearest: 'to the nearest rupee', 'nearest-half': 'to the nearest 50 paise', none: 'not rounded',
+};
 /** Working settings: they take effect when saved and carry no sign-off. */
 const NO_SIGN_OFF = [ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS];
 
 function describe(key: string, value: unknown): string {
   if (key === TAX_IDENTITY) {
     return value === true ? 'Confirmed: tax invoices may be e-mailed once approved' : 'Not confirmed: every tax invoice e-mail is held';
+  }
+  if (key === ROUND_OFF) {
+    const r = (value ?? null) as { method?: string; from?: string } | null;
+    return r === null || r.method === undefined ? 'Not rounded' : `Rounded ${ROUND_OFF_LABEL[r.method] ?? r.method}, from ${r.from ?? '?'}`;
   }
   if (key === DUE_DATE_CONVERSION) {
     return value === false ? 'Off: a tax invoice only when the payment comes' : 'On: an unpaid bill becomes a tax invoice on its due date';
@@ -144,7 +156,7 @@ export function SettingsSection({ ctx }: { ctx: OfficeContext }) {
   // The two treatments are always listed: absent is a real state with a
   // meaning (no GST; fund credited directly) that someone may need to change.
   const rows: Array<Setting | { key: string; missing: true }> = [
-    ...[GST, FUNDS_THROUGH_INCOME, TAX_IDENTITY, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, DUE_DATE_CONVERSION, REMINDER_DAYS]
+    ...[GST, FUNDS_THROUGH_INCOME, TAX_IDENTITY, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, DUE_DATE_CONVERSION, ROUND_OFF, REMINDER_DAYS]
       .filter(k => !stored.some(s => s.key === k))
       .map(k => ({ key: k, missing: true as const })),
     ...stored,
@@ -279,6 +291,9 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
   const [threshold, setThreshold] = useState(typeof gst.memberThresholdRupees === 'number' ? String(gst.memberThresholdRupees) : '');
   const [sinkingTaxable, setSinkingTaxable] = useState(gst.sinkingFundTaxable === true);
   const [roundToRupee, setRoundToRupee] = useState(gst.roundToRupee === true);
+  const roundCurrent = (settingKey === ROUND_OFF ? current ?? null : null) as { method?: string; from?: string } | null;
+  const [roundMethod, setRoundMethod] = useState(roundCurrent?.method ?? 'ceiling');
+  const [roundFrom, setRoundFrom] = useState(roundCurrent?.from ?? 'Nov 2026');
   const [flag, setFlag] = useState(settingKey === DUE_DATE_CONVERSION ? current !== false : current === true);
   const [text, setText] = useState(
     settingKey === GST || settingKey === FUNDS_THROUGH_INCOME || settingKey === TAX_IDENTITY ? ''
@@ -312,6 +327,10 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
       return value;
     }
     if (settingKey === FUNDS_THROUGH_INCOME || settingKey === TAX_IDENTITY || settingKey === DUE_DATE_CONVERSION) return flag;
+    if (settingKey === ROUND_OFF) {
+      if (!/^[A-Z][a-z]{2} \d{4}$/.test(roundFrom.trim())) throw new Error('Enter the first month as e.g. "Nov 2026".');
+      return { method: roundMethod, from: roundFrom.trim() };
+    }
     if (settingKey === 'billing.invoicePrefix') return text.trim();
     if (settingKey === CONVERSION_MODE) {
       if (text !== 'immediate' && text !== 'approval' && text !== 'on-release') throw new Error('Choose immediate, approval or on release.');
@@ -422,7 +441,25 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
           </label>
         </div>
       )}
-      {settingKey !== GST && settingKey !== FUNDS_THROUGH_INCOME && settingKey !== TAX_IDENTITY && settingKey !== DUE_DATE_CONVERSION && (
+      {settingKey === ROUND_OFF && (
+        <div className="space-y-2">
+          <div>
+            <label htmlFor="gov-round-method" className={labelClass}>How to round</label>
+            <select id="gov-round-method" data-autofocus className={inputClass} value={roundMethod} onChange={e => setRoundMethod(e.target.value)}>
+              <option value="ceiling">Ceiling: up to the next rupee (₹12,574.08 → ₹12,575)</option>
+              <option value="nearest">Nearest rupee (₹9,531.45 → ₹9,531)</option>
+              <option value="nearest-half">Nearest 50 paise (₹9,531.45 → ₹9,531.50)</option>
+              <option value="none">None: not rounded</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="gov-round-from" className={labelClass}>From the bills of (month)</label>
+            <input id="gov-round-from" className={inputClass} value={roundFrom} onChange={e => setRoundFrom(e.target.value)} placeholder="Nov 2026" />
+          </div>
+          <p className="text-[11px] text-[var(--mv-muted)]">{KNOWN[ROUND_OFF].help}</p>
+        </div>
+      )}
+      {settingKey !== GST && settingKey !== FUNDS_THROUGH_INCOME && settingKey !== TAX_IDENTITY && settingKey !== DUE_DATE_CONVERSION && settingKey !== ROUND_OFF && (
         <div>
           <label htmlFor="gov-setting-value" className={labelClass}>{KNOWN[settingKey] === undefined ? 'Value (JSON)' : 'Value'}</label>
           {settingKey === CONVERSION_MODE

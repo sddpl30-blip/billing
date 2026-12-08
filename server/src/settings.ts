@@ -17,6 +17,8 @@ import { badRequest, conflict } from './http';
 import type { GstTreatment } from './posting';
 import { ARREARS_LABEL_DEFAULT } from '../../src/accounting/billLabel';
 import type { AreaBasis, MaintenanceRate } from '../../src/accounting/rates';
+import { ROUND_OFF_METHODS, type RoundOffRule } from '../../src/accounting/roundOff';
+import { canonicalPeriod } from '../../src/accounting/clock';
 
 export interface SettingRow {
   readonly key: string;
@@ -271,6 +273,21 @@ export async function reminderDaysBefore(tx: Queryable, societyId: string): Prom
  * second person. Until then every tax invoice e-mail is held, so no owner
  * receives an invoice carrying a placeholder registration.
  */
+/**
+ * How bill totals are rounded, and from which month: only once a second
+ * person has approved it, since it changes what owners are billed. Unset,
+ * unapproved or malformed: not rounded.
+ */
+export async function roundOffRule(tx: Queryable, societyId: string): Promise<RoundOffRule | null> {
+  const row = await readOne(tx, societyId, SETTING_KEYS.ROUND_OFF);
+  if (row === null || !row.approved) return null;
+  const v = row.value as { method?: unknown; from?: unknown } | null;
+  if (v === null || typeof v !== 'object') return null;
+  const method = ROUND_OFF_METHODS.find(m => m === v.method);
+  const from = typeof v.from === 'string' ? canonicalPeriod(v.from) : null;
+  return method === undefined || from === null ? null : { method, from };
+}
+
 /**
  * Whether an unpaid bill becomes a tax invoice on its due date. On unless the
  * committee switched it off and a second person approved that: an unapproved

@@ -65,6 +65,8 @@ export interface InvoicePayload {
    */
   readonly taxRoundedToRupee?: boolean;
   readonly net: number;
+  /** Paise the total was rounded by (billing.roundOff): negative when rounded down. Absent when not rounded. */
+  readonly roundOff?: number;
   readonly gross: number;
   readonly outstanding: number;
   readonly state: string;
@@ -142,6 +144,11 @@ export interface ReceiptPayload {
   readonly reversed?: { readonly on: string; readonly reason: string | null };
 }
 
+/** A round off as printed: "+0.92" or "-0.40". */
+function signedMoney(paise: number): string {
+  return `${paise < 0 ? '-' : '+'}${money(Math.abs(paise))}`;
+}
+
 const HEAD_LABEL: Record<string, string> = {
   maintenance: 'Maintenance charges',
   sinking: 'Sinking fund contribution',
@@ -149,6 +156,7 @@ const HEAD_LABEL: Record<string, string> = {
   rental: 'Common space rental',
   reimbursement: 'Reimbursable expenses',
   other: 'Other receipts',
+  roundoff: 'Round off',
 };
 
 function header(page: PdfPage, society: InvoicePayload['society'], title: string): void {
@@ -410,6 +418,7 @@ function renderProformaInvoice(payload: InvoicePayload, pi: ProformaDetails): Bu
     sums.push(['GST: not applicable on this bill', 0, false]);
   }
   if (nonTaxable > 0) sums.push(['Add: Charges not subject to GST', nonTaxable, false]);
+  if (payload.roundOff !== undefined && payload.roundOff !== 0) sums.push(['Round off', payload.roundOff, false]);
   // This bill on its own, before what was owed already, when the two differ.
   if (pi.previousOutstanding !== 0) sums.push(['Current Bill Value', payload.gross, false]);
   sums.push([pi.previousOutstanding < 0 ? 'Less: Advance held' : 'Previous Outstanding', pi.previousOutstanding, false]);
@@ -419,7 +428,7 @@ function renderProformaInvoice(payload: InvoicePayload, pi: ProformaDetails): Bu
   for (const [label, value, bold] of sums) {
     if (bold) page.box(labelX, sy - 18, right - labelX, 18, 0.92);
     page.text(label, { x: labelX + 6, y: sy - 13, size: 9.5, face: bold ? 'bold' : 'regular' });
-    page.textRight(money(value), cols.amountRight, { y: sy - 13, size: 9.5, face: bold ? 'bold' : 'mono' });
+    page.textRight(label === 'Round off' ? signedMoney(value) : money(value), cols.amountRight, { y: sy - 13, size: 9.5, face: bold ? 'bold' : 'mono' });
     sy -= 18;
     page.line(labelX, sy, right, sy, 0.8);
   }
@@ -618,6 +627,7 @@ function renderTaxInvoiceInAssociationFormat(payload: InvoicePayload, ti: TaxInv
     sums.push(['Value of Supply', money(payload.net), false]);
     sums.push(['GST', 'Not applicable', false]);
   }
+  if (payload.roundOff !== undefined && payload.roundOff !== 0) sums.push(['Round off', signedMoney(payload.roundOff), false]);
   sums.push(['Total Invoice Amount', money(payload.gross), true]);
   let sy = sumTop;
   for (const [label, value, bold] of sums) {
@@ -783,6 +793,11 @@ function renderStandardInvoice(stored: InvoicePayload): Buffer {
     page.text('No GST charged on this document', {
       x: taxableX - 90, size: 8.5, grey: 0.45,
     });
+    page.down(15);
+  }
+  if (payload.roundOff !== undefined && payload.roundOff !== 0) {
+    page.text('Round off', { x: taxableX - 90, size: 9.5 });
+    page.textRight(signedMoney(payload.roundOff), amountRight - 6, { size: 9.5, face: 'mono' });
     page.down(15);
   }
   page.down(2);
@@ -994,12 +1009,15 @@ export async function invoicePayload(
       WHERE document_id = $1 ORDER BY position`,
     [input.documentId],
   );
-  const lines = lineRows.rows.map(line => ({
+  const allLines = lineRows.rows.map(line => ({
     head: line.head,
     label: HEAD_LABEL[line.head] ?? line.head,
     amount: Number(line.amount),
     taxable: line.taxable === 't' || line.taxable === 'true',
   }));
+  // The round off is printed as its own row above the total, not as a service.
+  const lines = allLines.filter(l => l.head !== 'roundoff');
+  const roundOff = allLines.filter(l => l.head === 'roundoff').reduce((sum, l) => sum + l.amount, 0);
   const net = lines.reduce((sum, line) => sum + line.amount, 0);
 
   const isTaxInvoice = row.state === 'tax-invoice' && row.tax_invoice_no !== null;
@@ -1073,7 +1091,8 @@ export async function invoicePayload(
     net,
     // Before conversion the figure on the document is an estimate; after it,
     // the gross the ledger was posted with.
-    gross: isTaxInvoice ? Number(row.gross) : net + Number(row.estimated_tax),
+    gross: isTaxInvoice ? Number(row.gross) : net + Number(row.estimated_tax) + roundOff,
+    ...(roundOff === 0 ? {} : { roundOff }),
     outstanding: Number(row.outstanding),
     state: row.state,
     ...(pi === undefined ? {} : { pi }),
