@@ -601,7 +601,7 @@ export async function convertToTaxInvoice(
     async () => {
       const sequence = await tx.query<{ next: string }>(
         `SELECT COALESCE(MAX(
-                  NULLIF(regexp_replace(tax_invoice_no, '^.*/', ''), '')::int
+                  substring(tax_invoice_no from '/([0-9]+)$')::int
                 ), 0) + 1 AS next
            FROM billing_documents
           WHERE society_id = $1 AND tax_invoice_no LIKE $2 AND opening_batch_id IS NULL`,

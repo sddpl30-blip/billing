@@ -375,7 +375,7 @@ export async function buildSnapshot(
   // The series the register must continue from. Read off the issued numbers
   // rather than kept in a counter, so it cannot fall behind the documents.
   const sequence = await tx.query<{ highest: string | null }>(
-    `SELECT MAX(NULLIF(regexp_replace(tax_invoice_no, '^.*/', ''), '')::int)::text AS highest
+    `SELECT MAX(substring(tax_invoice_no from '/([0-9]+)$')::int)::text AS highest
        FROM billing_documents
       WHERE society_id = $1 AND tax_invoice_no IS NOT NULL
         -- An opening due brought forward is numbered in its own OB/ series

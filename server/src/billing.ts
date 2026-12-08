@@ -252,7 +252,7 @@ export async function runBilling(
     { societyId: input.societyId, kind: 'proforma', scope: series.scope },
     async () => {
       const next = await tx.query<{ next: string }>(
-        `SELECT COALESCE(MAX(NULLIF(regexp_replace(proforma_no, '^.*/', ''), '')::int), 0) + 1 AS next
+        `SELECT COALESCE(MAX(substring(proforma_no from '/([0-9]+)$')::int), 0) + 1 AS next
            FROM billing_documents
           WHERE society_id = $1 AND proforma_no LIKE $2`,
         [input.societyId, `${series.prefix}%`],

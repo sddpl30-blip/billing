@@ -341,7 +341,7 @@ export function createAdminRoutes(deps: AdminRouteDependencies): RouteDefinition
         { societyId: principal.societyId, kind: 'note', scope: input.kind },
         async () => {
           const series = await tx.query<{ next: string }>(
-            `SELECT COALESCE(MAX(NULLIF(regexp_replace(note_no, '^.*/', ''), '')::int), 0) + 1 AS next
+            `SELECT COALESCE(MAX(substring(note_no from '/([0-9]+)$')::int), 0) + 1 AS next
                FROM invoice_adjustments WHERE society_id = $1 AND kind = $2`,
             [principal.societyId, input.kind],
           );
