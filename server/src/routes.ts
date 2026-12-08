@@ -54,7 +54,7 @@ import {
   tdsSummary, trialBalance,
 } from './reports';
 import { ROUND_OFF_METHODS } from '../../src/accounting/roundOff';
-import { CAM_UPLOAD_MAX_BYTES, checkCamUpload } from './camUpload';
+import { CAM_UPLOAD_MAX_BYTES, checkArrears, checkCamUpload } from './camUpload';
 import { SETTING_KEYS, conversionMode, gstTreatment, invoicePrefix, quickMessages, readSettings, taxIdentityConfirmed, writeSetting } from './settings';
 import { BULK_PAYMENTS_MAX_BYTES, checkBulkPayments } from './bulkPayments';
 
@@ -845,6 +845,19 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         : outcome.problems === 0
           ? `All ${outcome.lines.length} lines are ready. Nothing has been raised yet.`
           : `${outcome.problems} line${outcome.problems === 1 ? ' has' : 's have'} a problem. Nothing has been raised.`,
+    });
+  });
+
+  /** A sheet of dues set against the books as at a date. Reads only. */
+  const arrearsCheck = route('POST', '/api/reports/arrears-check', async (ctx) => {
+    const principal = need(ctx, 'report.read');
+    const input = ctx.body(v.object({ csv: v.string({ min: 1, max: CAM_UPLOAD_MAX_BYTES }), asAt: v.isoDate() }));
+    const result = await checkArrears(pool, { societyId: principal.societyId, csv: input.csv, asAt: input.asAt });
+    const differ = result.lines.filter(l => l.differencePaise !== null && l.differencePaise !== 0).length;
+    return ok({
+      asAt: input.asAt, ...result, differ,
+      note: `${result.lines.length} flats checked against the books as at ${input.asAt}: ${differ} differ` +
+        `${result.missing.length > 0 ? `; ${result.missing.length} flats owe in the books but are not on the sheet` : ''}.`,
     });
   });
 
@@ -3603,7 +3616,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     reissuePlan, reissueSamplePdf, reissueRun, reissueMap,
     cancelDocument, cancelUnsentPeriod,
     recordPayment, importPayments, listPayments, reversePayment,
-    camUpload, listReceiptRequests, requestReceipt, decideReceiptRequest, decideManyReceiptRequests, documentDispatches,
+    camUpload, arrearsCheck, listReceiptRequests, requestReceipt, decideReceiptRequest, decideManyReceiptRequests, documentDispatches,
     listVendors, addVendor, addVendorBill, listVendorBills, approveVendorBill,
     bookVendorBillRoute, payVendorBill, remitTdsRoute,
     listBankAccounts, addBankAccount, importStatement, listBankTransactions, matchBankTransaction, reconcile,

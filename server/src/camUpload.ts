@@ -154,3 +154,70 @@ export async function checkCamUpload(
   }
   return out;
 }
+
+export interface ArrearsLine {
+  readonly line: number;
+  readonly flatNo: string;
+  /** What the sheet says the flat owed. */
+  readonly sheetPaise: number | null;
+  /** What the books say, as at the date: receivable less advance held. */
+  readonly booksPaise: number | null;
+  readonly differencePaise: number | null;
+  readonly problems: readonly string[];
+}
+
+/**
+ * Compares a sheet of dues (flat, amount owed, such as the committee's "Upto
+ * Sept 2026" column) with the books as at a date: what each flat owes on the
+ * maintenance receivable, less any advance held. Reads only.
+ * Flats in the books with dues but missing from the sheet are listed too.
+ */
+export async function checkArrears(
+  tx: Queryable,
+  input: { societyId: string; csv: string; asAt: string },
+): Promise<{ lines: ArrearsLine[]; missing: Array<{ flatNo: string; booksPaise: number }> }> {
+  const table = readCsvTable(input.csv, {
+    aliases: {
+      flat_no: ['flat', 'flat_number', 'flatno', 'unit', 'unit_no'],
+      amount: ['due', 'dues', 'outstanding', 'arrears', 'balance', 'amount_rs', 'upto_sept_2026', 'upto_sep_2026', 'previous_outstanding'],
+    },
+    required: ['flat_no', 'amount'],
+    maxRows: CAM_UPLOAD_MAX_ROWS,
+    maxBytes: CAM_UPLOAD_MAX_BYTES,
+  });
+  const books = await tx.query<{ flat_no: string; due: string }>(
+    `SELECT f.flat_no,
+            COALESCE((SELECT sum(p.debit - p.credit) FROM journal_postings p JOIN journal_entries e ON e.id = p.entry_id
+                       WHERE e.society_id = f.society_id AND p.account_code = '1100' AND p.party = f.flat_no AND e.entry_date <= $2::date), 0)
+          - COALESCE((SELECT sum(p.credit - p.debit) FROM journal_postings p JOIN journal_entries e ON e.id = p.entry_id
+                       WHERE e.society_id = f.society_id AND p.account_code = '2300' AND p.party = f.flat_no AND e.entry_date <= $2::date), 0) AS due
+       FROM flats f WHERE f.society_id = $1 AND f.flat_no <> 'DEMO-1'`,
+    [input.societyId, input.asAt],
+  );
+  const byNo = new Map(books.rows.map(r => [r.flat_no.trim().toUpperCase(), r]));
+  const seen = new Set<string>();
+  const lines: ArrearsLine[] = [];
+  for (const { line, values } of table.rows) {
+    const problems: string[] = [];
+    const flatNo = (values.flat_no ?? '').trim();
+    const row = byNo.get(flatNo.toUpperCase()) ?? null;
+    if (row === null) problems.push(`no flat "${flatNo}" in the society`);
+    else if (seen.has(row.flat_no)) problems.push('this flat is on the sheet twice');
+    else seen.add(row.flat_no);
+    const raw = (values.amount ?? '').trim().replace(/^\((.*)\)$/, '-$1');
+    const sheet = raw === '' || raw === '-' ? 0 : rupeesToPaise(raw.replace(/^-/, ''));
+    const signed = sheet === null ? null : raw.startsWith('-') ? -sheet : sheet;
+    if (signed === null) problems.push(`amount "${values.amount}" is not rupees`);
+    const booksPaise = row === null ? null : Number(row.due);
+    lines.push({
+      line, flatNo: row?.flat_no ?? flatNo, sheetPaise: signed, booksPaise,
+      differencePaise: signed === null || booksPaise === null ? null : booksPaise - signed,
+      problems,
+    });
+  }
+  const missing = books.rows
+    .filter(r => !seen.has(r.flat_no) && Number(r.due) !== 0)
+    .map(r => ({ flatNo: r.flat_no, booksPaise: Number(r.due) }))
+    .sort((a, b) => a.flatNo.localeCompare(b.flatNo));
+  return { lines, missing };
+}

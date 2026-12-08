@@ -6177,6 +6177,25 @@ await check('bills from a sheet: checked first, several months at once, raised a
   equal(again.body.problems, 3, 'the same sheet again: every line is already billed');
 });
 
+await check('the arrears check sets a sheet of dues against the books and changes nothing', async () => {
+  const asAt = '2026-12-31';
+  const books = psql(`SELECT f.flat_no || '|' || COALESCE((SELECT sum(p.debit - p.credit) FROM journal_postings p JOIN journal_entries e ON e.id = p.entry_id
+      WHERE e.society_id = f.society_id AND p.account_code = '1100' AND p.party = f.flat_no AND e.entry_date <= '${asAt}'), 0)
+      - COALESCE((SELECT sum(p.credit - p.debit) FROM journal_postings p JOIN journal_entries e ON e.id = p.entry_id
+      WHERE e.society_id = f.society_id AND p.account_code = '2300' AND p.party = f.flat_no AND e.entry_date <= '${asAt}'), 0)
+    FROM flats f WHERE f.society_id = '${fixture.societyId}' AND f.flat_no <> 'DEMO-1' ORDER BY f.flat_no LIMIT 2;`).out.split('\n').map(r => r.split('|'));
+  const [a, b] = books;
+  const csv = `flat_no,upto_sept_2026\n${a[0]},${(Number(a[1]) / 100).toFixed(2)}\n${b[0]},${(Number(b[1]) / 100 + 10).toFixed(2)}\nNOPE-1,5\n`;
+  const before = psql(`SELECT count(*) FROM journal_entries WHERE society_id = '${fixture.societyId}';`).out;
+  const r = await manager.post('/api/reports/arrears-check', { csv, asAt });
+  equal(r.status, 200, `checked ${JSON.stringify(r.body).slice(0, 200)}`);
+  equal(r.body.lines[0].differencePaise, 0, 'the matching flat matches');
+  equal(r.body.lines[1].differencePaise, -1000, 'the other is ₹10 off, and says so');
+  truthy(r.body.lines[2].problems.length > 0, 'an unknown flat is named');
+  equal(r.body.differ, 1, 'one differs');
+  equal(psql(`SELECT count(*) FROM journal_entries WHERE society_id = '${fixture.societyId}';`).out, before, 'nothing written');
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {

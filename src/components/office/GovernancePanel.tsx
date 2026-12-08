@@ -25,10 +25,11 @@ import { ReceiptsSection } from './governance/ReceiptsSection';
 import { TaxInvoicesSection } from './governance/TaxInvoicesSection';
 import { ThisMonthSection } from './governance/ThisMonthSection';
 import { SheetBillsSection } from './governance/SheetBillsSection';
+import { ArrearsCheckSection } from './governance/ArrearsCheckSection';
 import { BulkEmailSection } from './governance/BulkEmailSection';
 import { DemoReminder, DemoResidentSection } from './governance/DemoResidentSection';
 
-type TabKey = 'month' | 'sheet' | 'rates' | 'settings' | 'periods' | 'corrections' | 'receipts' | 'taxinv' | 'maillog' | 'users' | 'flats' | 'opening' | 'profile' | 'helpdesk' | 'notices' | 'email' | 'demo' | 'password';
+type TabKey = 'month' | 'sheet' | 'arrears' | 'rates' | 'settings' | 'periods' | 'corrections' | 'receipts' | 'taxinv' | 'maillog' | 'users' | 'flats' | 'opening' | 'profile' | 'helpdesk' | 'notices' | 'email' | 'demo' | 'password';
 
 interface Tab {
   readonly key: TabKey;
@@ -40,6 +41,7 @@ interface Tab {
 const TABS: readonly Tab[] = [
   { key: 'month', label: 'This month', anyOf: ['billing.release', 'billing.approve', 'billing.convert', 'settings.manage'] },
   { key: 'sheet', label: 'Bills from a sheet', anyOf: ['billing.run'] },
+  { key: 'arrears', label: 'Arrears check', anyOf: ['report.read'] },
   { key: 'rates', label: 'Rates', anyOf: ['settings.manage', 'rate.approve'] },
   { key: 'settings', label: 'Settings & GST', anyOf: ['settings.manage', 'rate.approve'] },
   { key: 'periods', label: 'Periods', anyOf: ['period.close', 'period.reopen'] },
@@ -97,6 +99,7 @@ export default function GovernancePanel({ ctx }: { ctx: OfficeContext }) {
         {current.key === 'receipts' && <ReceiptsSection ctx={ctx} />}
         {current.key === 'month' && <ThisMonthSection ctx={ctx} />}
         {current.key === 'sheet' && <SheetBillsSection ctx={ctx} />}
+        {current.key === 'arrears' && <ArrearsCheckSection ctx={ctx} />}
         {current.key === 'taxinv' && <TaxInvoicesSection ctx={ctx} />}
         {current.key === 'maillog' && <MailLogSection ctx={ctx} />}
         {current.key === 'users' && <UsersSection ctx={ctx} />}
