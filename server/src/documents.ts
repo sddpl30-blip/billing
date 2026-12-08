@@ -138,6 +138,8 @@ export interface ReceiptPayload {
   readonly instrumentRef: string | null;
   readonly allocations: ReadonlyArray<{ taxInvoiceNo: string | null; amount: number }>;
   readonly heldAsAdvance: number;
+  /** Set when the receipt was reversed: it is printed with a stamp and settles nothing. */
+  readonly reversed?: { readonly on: string; readonly reason: string | null };
 }
 
 const HEAD_LABEL: Record<string, string> = {
@@ -873,14 +875,24 @@ export function renderReceipt(payload: ReceiptPayload): Buffer {
   page.textRight(`INR ${money(payload.amount)}`, right - 8, { size: 13, face: 'bold' });
   page.down(38);
 
-  page.text('Applied to', { size: 8.5, grey: 0.45 });
+  if (payload.reversed !== undefined) {
+    page.text(`REVERSED on ${payload.reversed.on}`, { size: 14, face: 'bold' });
+    page.down(16);
+    page.text(
+      `This receipt was cancelled${payload.reversed.reason ? `: ${payload.reversed.reason}` : ''}. ` +
+      'It settles nothing; the books carry the reversing entry.',
+      { size: 9, grey: 0.3 },
+    );
+    page.down(20);
+  }
+  page.text(payload.reversed === undefined ? 'Applied to' : 'Was applied to (now undone)', { size: 8.5, grey: 0.45 });
   page.down(16);
   for (const allocation of payload.allocations) {
     page.text(allocation.taxInvoiceNo ?? 'Held on account', { x: left + 6, size: 10 });
     page.textRight(money(allocation.amount), right - 6, { size: 10, face: 'mono' });
     page.down(15);
   }
-  if (payload.heldAsAdvance > 0) {
+  if (payload.heldAsAdvance > 0 && payload.reversed === undefined) {
     page.down(4);
     page.text(
       `INR ${money(payload.heldAsAdvance)} is held as an advance on this flat’s account ` +
@@ -1297,6 +1309,28 @@ export type GeneratedKind = 'tax-invoice' | 'proforma' | 'receipt';
  * for the same document returns the stored payload's rendering, which is why
  * `reprint` exists and why it is the default.
  */
+/** When and why a receipt was reversed, or null while it stands. */
+export async function receiptReversal(
+  tx: Queryable, societyId: string, paymentId: string,
+): Promise<{ on: string; reason: string | null } | null> {
+  const r = await tx.query<{ on: string; reason: string | null }>(
+    `SELECT rev.entry_date::text AS on,
+            (SELECT a.detail->>'reason' FROM audit_log a
+              WHERE a.society_id = p.society_id AND a.action = 'payment.reverse' AND a.subject_id = p.id::text
+              ORDER BY a.at DESC LIMIT 1) AS reason
+       FROM payments p
+       JOIN journal_entries je ON je.id = p.posted_entry_id
+       JOIN journal_entries rev ON rev.id = je.reversed_by
+      WHERE p.id = $1 AND p.society_id = $2`,
+    [paymentId, societyId],
+  );
+  return r.rows[0] ?? null;
+}
+
+function withReversal(payload: ReceiptPayload, reversal: { on: string; reason: string | null } | null): ReceiptPayload {
+  return reversal === null ? payload : { ...payload, reversed: reversal };
+}
+
 export async function generateDocument(
   tx: Queryable,
   input: {
@@ -1339,7 +1373,7 @@ export async function generateDocument(
     if (row !== undefined) {
       const payload = JSON.parse(row.render_payload) as unknown;
       const pdf = input.kind === 'receipt'
-        ? renderReceipt(payload as ReceiptPayload)
+        ? renderReceipt(withReversal(payload as ReceiptPayload, await receiptReversal(tx, input.societyId, subjectId)))
         : renderInvoice(payload as InvoicePayload);
       return { pdf, payload, generatedId: row.id, reprinted: true };
     }
@@ -1357,8 +1391,9 @@ export async function generateDocument(
     ? ((payload as InvoicePayload).kind === 'tax-invoice' ? 'tax-invoice' : 'proforma')
     : input.kind;
 
+  const reversal = input.kind === 'receipt' ? await receiptReversal(tx, input.societyId, subjectId) : null;
   const pdf = input.kind === 'receipt'
-    ? renderReceipt(payload as ReceiptPayload)
+    ? renderReceipt(withReversal(payload as ReceiptPayload, reversal))
     : renderInvoice(payload as InvoicePayload);
 
   const inserted = await tx.query<{ id: string }>(

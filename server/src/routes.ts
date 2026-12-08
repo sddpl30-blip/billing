@@ -1795,9 +1795,15 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     const result = await pool.query<{
       id: string; receipt_no: string; flat_no: string; received_on: string; amount: string;
       method: string; instrument_ref: string | null; allocations: string;
+      reversed_on: string | null; reversal_reason: string | null;
     }>(
       `SELECT p.id, p.receipt_no, f.flat_no, p.received_on::text, p.amount::text, p.method,
               p.instrument_ref,
+              rev.entry_date::text AS reversed_on,
+              (SELECT a.detail->>'reason' FROM audit_log a
+                WHERE a.society_id = p.society_id AND a.action = 'payment.reverse'
+                  AND a.subject_id = p.id::text
+                ORDER BY a.at DESC LIMIT 1) AS reversal_reason,
               COALESCE((
                 SELECT json_agg(json_build_object(
                          'documentId', a.document_id,
@@ -1809,6 +1815,8 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
                  WHERE a.payment_id = p.id
               ), '[]'::json)::text AS allocations
          FROM payments p JOIN flats f ON f.id = p.flat_id
+         LEFT JOIN journal_entries je ON je.id = p.posted_entry_id
+         LEFT JOIN journal_entries rev ON rev.id = je.reversed_by
         WHERE p.society_id = $1${filter}
         ORDER BY p.received_on DESC, p.receipt_no DESC
         LIMIT $${params.length}`,
@@ -1824,7 +1832,10 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         amountPaise: Number(r.amount),
         method: r.method,
         instrumentRef: r.instrument_ref,
-        allocations: JSON.parse(r.allocations),
+        // A reversed receipt keeps its row and allocations for the history,
+        // but settles nothing: the ledger carries the mirror entry.
+        allocations: r.reversed_on === null ? JSON.parse(r.allocations) : [],
+        reversed: r.reversed_on === null ? null : { on: r.reversed_on, reason: r.reversal_reason },
       })),
     });
   });

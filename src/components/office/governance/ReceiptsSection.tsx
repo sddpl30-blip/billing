@@ -99,8 +99,14 @@ export function ReceiptsSection({ ctx }: { ctx: OfficeContext }) {
               <span className="flex-1 min-w-0 break-words">
                 <strong>{r.receiptNo}</strong> · flat {r.flatNo} · {formatRupees(r.amountPaise, { paise: true })} · {r.method} · {r.receivedOn}
                 {r.instrumentRef !== null && <span className="text-[var(--mv-muted)]"> · {r.instrumentRef}</span>}
+                {r.reversed != null && (
+                  <span className="ml-1 inline-block rounded px-1.5 py-0.5 text-xs font-semibold bg-red-50 text-red-700 border border-red-200"
+                    data-testid="receipt-reversed">
+                    Reversed on {r.reversed.on}{r.reversed.reason ? `: ${r.reversed.reason}` : ''}
+                  </span>
+                )}
               </span>
-              {mayPrepare && requests.data?.available === true && (
+              {mayPrepare && requests.data?.available === true && r.reversed == null && (
                 <Button onClick={() => setReversing({ id: r.id, receiptNo: r.receiptNo, flatNo: r.flatNo, amountPaise: r.amountPaise })}
                   aria-label={`Reverse receipt ${r.receiptNo}`}>Reverse…</Button>
               )}

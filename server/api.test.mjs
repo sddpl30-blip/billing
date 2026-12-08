@@ -5201,6 +5201,24 @@ await check('a receipt is added and then reversed, each needing a different pers
   const list = (await oTreasurer.get('/api/receipt-requests')).body;
   truthy(list.requests.some(r => r.kind === 'reverse' && r.decision === 'approved' && r.reason === rev.reason), 'the history is kept');
   equal(oCount(`SELECT count(*) FROM payments WHERE flat_id = '${flat.id}' AND receipt_no = '${pay.receiptNo}';`), 1, 'the receipt row is not deleted');
+  const shown = (await oTreasurer.get('/api/payments')).body.payments.find(p => p.id === pay.id);
+  equal(shown.reversed?.on, '2026-10-30', 'the list says when it was reversed');
+  equal(shown.reversed?.reason, rev.reason, 'and why');
+  equal(shown.allocations.length, 0, 'a reversed receipt settles nothing');
+  equal(oCount(`SELECT COALESCE(sum(jp.debit - jp.credit), 0) FROM journal_postings jp JOIN journal_entries e ON e.id = jp.entry_id
+     WHERE jp.account_code = '1000' AND e.id IN (SELECT posted_entry_id FROM payments WHERE id = '${pay.id}'
+        UNION SELECT reversed_by FROM journal_entries WHERE id = (SELECT posted_entry_id FROM payments WHERE id = '${pay.id}'));`), 0, 'the bank is back where it was');
+  const snap = await oTreasurer.get('/api/books/snapshot');
+  equal(snap.status, 200, 'the books load');
+  const entries = snap.body.snapshot?.entries ?? snap.body.entries ?? [];
+  const bank = entries.filter(e => e.reversalOf !== undefined || e.reversedBy !== undefined)
+    .flatMap(e => (e.postings ?? []).filter(p => (p.accountCode ?? p.a) === '1000').map(p => (p.debit ?? p.d) - (p.credit ?? p.c)));
+  equal(bank.reduce((a, b) => a + b, 0), 0, `the dashboard's bank figure nets the reversal out ${JSON.stringify(bank)}`);
+  const pdf = await fetch(`${base}/api/payments/${pay.id}/pdf`, {
+    headers: { Cookie: [...oTreasurer.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+  });
+  equal(pdf.status, 200, 'the receipt PDF still prints');
+  matches(Buffer.from(await pdf.arrayBuffer()).toString('latin1'), /REVERSED on 2026-10-30/, 'stamped as reversed');
   equal(oCount(`SELECT count(*) FROM receipt_requests WHERE society_id = '${oFixture.societyId}' AND decision = 'approved';`), 2, 'both decisions are on record');
   const rejected = await oSecretary.post('/api/receipt-requests', { ...add, instrumentRef: 'REQ-TEST-2' });
   equal((await oTreasurer.post(`/api/receipt-requests/${rejected.body.id}/decide`, { decision: 'rejected', note: 'Not received' })).status, 200, 'a rejection with a reason');
