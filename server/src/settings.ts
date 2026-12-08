@@ -113,7 +113,11 @@ export const SETTING_KEYS = {
   AUTO_CYCLE: 'billing.autoCycle',
   DUE_DATE_CONVERSION: 'billing.dueDateConversion',
   ROUND_OFF: 'billing.roundOff',
+  REPORT_TO: 'email.reportTo',
 } as const;
+
+/** Where run reports go until the committee sets its own list. */
+export const DEFAULT_REPORT_TO: readonly string[] = ['mvra2026@gmail.com'];
 
 /**
  * The per-member GST exemption when the setting does not name one: ₹7,500 a
@@ -308,6 +312,18 @@ export async function taxIdentityConfirmed(tx: Queryable, societyId: string): Pr
  * convenience, not a treatment, so no sign-off. The default list until the
  * office saves its own.
  */
+/**
+ * The addresses run reports and the month-end summary go to. A working
+ * setting (no sign-off): the committee's own list, or the default. An empty
+ * list saved on purpose means no reports.
+ */
+export async function reportRecipients(tx: Queryable, societyId: string): Promise<string[]> {
+  const row = await readOne(tx, societyId, SETTING_KEYS.REPORT_TO);
+  const value = row?.value;
+  if (!Array.isArray(value)) return [...DEFAULT_REPORT_TO];
+  return value.filter((x): x is string => typeof x === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x.trim())).map(x => x.trim());
+}
+
 export async function quickMessages(tx: Queryable, societyId: string, defaults: readonly string[]): Promise<string[]> {
   const row = await readOne(tx, societyId, SETTING_KEYS.QUICK_MESSAGES);
   const value = row?.value;

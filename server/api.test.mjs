@@ -1754,6 +1754,49 @@ await check('a release to a flat with no owner on record emails nobody', async (
   }
 });
 
+await check('the committee report e-mail goes to the report addresses with a CSV', async () => {
+  const withEmail = buildApp({ ...process.env, PORT: '0' }, {
+    runWorker: false, email: workingEmailProvider,
+  });
+  try {
+    const { port: emailPort } = await withEmail.listen();
+    const client = new Client(`http://127.0.0.1:${emailPort}`);
+    await client.signIn(`treasurer@${domain}`, PASSWORD);
+
+    // Unset, the report goes to the association's own address.
+    psql(`DELETE FROM society_settings WHERE society_id = '${fixture.societyId}' AND key = 'email.reportTo';`);
+    const before = sentMessages.length;
+    const r = await client.post('/api/reports/email-now', { period, kind: 'proforma' });
+    equal(r.status, 200, 'status');
+    equal(JSON.stringify(r.body.sentTo), JSON.stringify(['mvra2026@gmail.com']), 'default recipient');
+    const mail = sentMessages[sentMessages.length - 1];
+    equal(sentMessages.length, before + 1, 'one report message');
+    matches(mail.subject, /^\[Report\] Proforma invoices \(PI\) for Jul 2026/, 'subject');
+    equal(mail.attachments.length, 1, 'one attachment');
+    const csv = mail.attachments[0].body.toString('utf8');
+    matches(csv, /^"flat","owner","document no\.","amount \(Rs\)","e-mail","status","reason"/, 'CSV header');
+    const a102 = csv.split('\r\n').find(l => l.startsWith('"A-102"')) ?? '';
+    matches(a102, /^"A-102","[^"]*","[^"]+","[0-9.]+","owner\.a102@[^"]+","sent"/, 'A-102 was e-mailed');
+    matches(csv, /"C-301",[^\n]*"no e-mail address"|"C-301",[^\n]*"not sent/, 'C-301 did not get it, and says so');
+
+    // Bad lists are refused; a good one is used as given, lower-cased.
+    const sec = new Client(`http://127.0.0.1:${emailPort}`);
+    await sec.signIn(`secretary@${domain}`, PASSWORD);
+    const bad = await sec.put('/api/settings/email.reportTo', { value: 'not-an-address' });
+    equal(bad.status, 400, 'a bad address is refused');
+    const set = await sec.put('/api/settings/email.reportTo', { value: 'One@Example.test, two@example.test' });
+    equal(set.status, 200, 'the list is saved');
+    const sum = await client.post('/api/reports/email-now', { period, kind: 'month-end' });
+    equal(JSON.stringify(sum.body.sentTo), JSON.stringify(['one@example.test', 'two@example.test']), 'both addresses');
+    matches(sentMessages[sentMessages.length - 1].text, /Bills for Jul 2026: \d+, Rs [0-9.]+\./, 'month summary lines');
+    const audit = psql(`SELECT count(*) FROM audit_log WHERE society_id = '${fixture.societyId}' AND action = 'report.email';`);
+    equal(Number(audit.out) >= 2, true, 'each report is in the audit trail');
+  } finally {
+    psql(`DELETE FROM society_settings WHERE society_id = '${fixture.societyId}' AND key = 'email.reportTo';`);
+    await withEmail.close();
+  }
+});
+
 // --- cancelling a raised invoice ---------------------------------------------
 
 suite('cancellation');
@@ -2754,7 +2797,13 @@ await check('an office-bearer\'s e-mail or password cannot be changed by the off
   equal(p.status, 409, 'password');
   matches(p.body.message, /Only a resident account/, 'message');
   const e = await secretary.post(`/api/users/${target}/email`, { email: `takeover.${stamp}@${domain}` });
-  equal(e.status, 409, 'email');
+  equal(e.status, 409, 'not the treasurer\'s e-mail');
+  // A manager's mistyped address can be corrected, and it is audited.
+  const mgr = userOf('manager');
+  const fixed = await secretary.post(`/api/users/${mgr.id}/email`, { email: `manager.fixed.${stamp}@${domain}` });
+  equal(fixed.status, 200, `the manager's e-mail ${JSON.stringify(fixed.body).slice(0, 200)}`);
+  equal((await secretary.post(`/api/users/${mgr.id}/password`, { password: 'manager-password-9' })).status, 409, 'but never their password');
+  equal((await secretary.post(`/api/users/${mgr.id}/email`, { email: mgr.email })).status, 200, 'and back');
 });
 
 await check('nor the secretary\'s own, and only the secretary may use these', async () => {

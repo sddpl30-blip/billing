@@ -44,7 +44,7 @@ import { issueForPeriod, issueTaxInvoice } from './taxInvoiceIssue';
 import { reissueCandidates, reissueMapping, reissueOne, reissueSample } from './reissue';
 import { payLink } from './residentPay';
 import { DEFAULT_QUICK_MESSAGES, composeHtml, composeText, dottedDate, finalNote } from './emailCompose';
-import { alignDueDatesOnRelease, listDocuments, migrationApplied, runBilling } from './billing';
+import { alignDueDatesOnRelease, listDocuments, migrationApplied, periodBounds, runBilling } from './billing';
 import { cancellationCreditNote, generateDocument } from './documents';
 import { allocateNumber, lockFlatBalance } from './series';
 import { settleAdvanceFor } from './advances';
@@ -57,6 +57,7 @@ import { ROUND_OFF_METHODS } from '../../src/accounting/roundOff';
 import { CAM_UPLOAD_MAX_BYTES, checkArrears, checkCamUpload } from './camUpload';
 import { SETTING_KEYS, conversionMode, gstTreatment, invoicePrefix, quickMessages, readSettings, taxIdentityConfirmed, writeSetting } from './settings';
 import { BULK_PAYMENTS_MAX_BYTES, checkBulkPayments } from './bulkPayments';
+import { monthSummaryLines, periodReportRows, receiptRequestRows, sendPeriodReport, sendRunReport } from './runReport';
 
 export interface RouteDependencies {
   readonly pool: PgPool;
@@ -618,6 +619,14 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       }
       value = { method: r.method, from: canonicalPeriod(r.from) };
     }
+    if (ctx.params.key === SETTING_KEYS.REPORT_TO) {
+      const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/[\s,;]+/) : null;
+      const cleaned = (list ?? []).map(x => (typeof x === 'string' ? x.trim() : '')).filter(x => x !== '');
+      if (list === null || cleaned.length > 10 || cleaned.some(x => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x))) {
+        throw badRequest('Report e-mails: up to 10 addresses, separated by commas.');
+      }
+      value = [...new Set(cleaned.map(x => x.toLowerCase()))];
+    }
     if (ctx.params.key === SETTING_KEYS.DUE_DATE_CONVERSION && typeof value !== 'boolean') {
       throw badRequest('Tax invoice on the due date is on (true) or off (false).');
     }
@@ -849,6 +858,31 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
   });
 
   /** A sheet of dues set against the books as at a date. Reads only. */
+  /** Sends the committee's report e-mail now: a month's PIs, its tax invoices, or the month-end summary. */
+  const emailReportNow = route('POST', '/api/reports/email-now', async (ctx) => {
+    const principal = need(ctx, 'report.read');
+    const input = ctx.body(v.object({
+      period: v.string({ min: 6, max: 20 }),
+      kind: v.enumOf(['proforma', 'tax-invoice', 'month-end'] as const),
+    }));
+    const period = canonicalPeriod(input.period);
+    if (period === null) throw badRequest('Give the month as, for example, "Nov 2026".');
+    if (!deps.email.delivers) throw conflict(`No email provider is configured (${deps.email.name}), so no report can be sent.`);
+    const reportDeps = { pool, email: deps.email, log: deps.log };
+    if (input.kind === 'month-end') {
+      const { startsOn, endsOn } = periodBounds(period);
+      const rows = await periodReportRows(pool, principal.societyId, period, 'proforma');
+      const r = await sendRunReport(reportDeps, principal.societyId, {
+        title: `Month summary, ${period} (asked for by ${principal.email})`,
+        summary: await monthSummaryLines(pool, principal.societyId, { period, firstDay: startsOn, lastDay: endsOn }),
+        rows: rows.rows, leftOut: rows.leftOut, fileName: `month-${period.replace(/\s+/g, '-')}.csv`, actorLabel: principal.email,
+      });
+      return ok({ sentTo: r.sentTo, failed: r.failed });
+    }
+    const r = await sendPeriodReport(reportDeps, principal.societyId, period, input.kind, `report asked for by ${principal.email}`, principal.email);
+    return ok({ sentTo: r.sentTo, failed: r.failed });
+  });
+
   const arrearsCheck = route('POST', '/api/reports/arrears-check', async (ctx) => {
     const principal = need(ctx, 'report.read');
     const input = ctx.body(v.object({ csv: v.string({ min: 1, max: CAM_UPLOAD_MAX_BYTES }), asAt: v.isoDate() }));
@@ -1386,7 +1420,11 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       });
       results.push({ documentId: row.id, outcome: mailed.outcome, note: mailed.note });
     }
-    return ok({ attempted: results.length, remaining: pending.rows.length - results.length, results });
+    const remainingMail = pending.rows.length - results.length;
+    if (remainingMail === 0 && results.length > 0) {
+      await sendPeriodReport({ pool, email: deps.email, log: deps.log }, principal.societyId, period, 'tax-invoice', 'e-mail run finished', principal.email);
+    }
+    return ok({ attempted: results.length, remaining: remainingMail, results });
   });
 
   // --- re-issuing a month's tax invoices under new numbers ---------------------
@@ -1480,7 +1518,19 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       }
     }
     const reissued = results.filter(r => r.ok).length;
-    return ok({ reissued, failed: results.length - reissued, remaining: ready.length - results.length, results });
+    const remainingReissue = ready.length - results.length;
+    if (results.length > 0) {
+      await sendRunReport({ pool, email: deps.email, log: deps.log }, principal.societyId, {
+        title: `Tax invoices re-issued for ${period}${remainingReissue > 0 ? ` (batch; ${remainingReissue} still to do)` : ''}`,
+        rows: results.map(r => ({
+          flatNo: r.flatNo, owner: null, documentNo: r.ok ? `${r.newNo ?? ''} (was ${r.oldNo})` : r.oldNo, amountPaise: 0, email: null,
+          status: r.ok ? 'reissued' : 'failed', reason: r.error ?? null,
+        })),
+        leftOut: plan.candidates.filter(c => c.blocked !== null).map(c => ({ flatNo: c.flatNo, why: String(c.blocked) })),
+        fileName: `reissue-${period.replace(/\s+/g, '-')}.csv`, actorLabel: principal.email,
+      });
+    }
+    return ok({ reissued, failed: results.length - reissued, remaining: remainingReissue, results });
   });
 
   const reissueMap = route('GET', '/api/billing/periods/:period/reissue/mapping', async (ctx) => {
@@ -2217,6 +2267,13 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       } catch (err) {
         failed.push({ id, why: err instanceof Error ? err.message : 'failed' });
       }
+    }
+    if (done.length + failed.length > 0) {
+      const rows = await receiptRequestRows(pool, principal.societyId, done.map(d => d.id), failed);
+      await sendRunReport({ pool, email: deps.email, log: deps.log }, principal.societyId, {
+        title: `Receipts ${input.decision === 'approved' ? 'approved' : 'rejected'} by ${principal.email}${next < input.ids.length ? ` (batch; ${input.ids.length - next} still to do)` : ''}`,
+        rows, fileName: `receipts-${isoDateInIndia()}.csv`, actorLabel: principal.email,
+      });
     }
     return ok({ done, failed, remaining: input.ids.length - next, remainingIds: input.ids.slice(next) });
   });
@@ -3616,7 +3673,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     reissuePlan, reissueSamplePdf, reissueRun, reissueMap,
     cancelDocument, cancelUnsentPeriod,
     recordPayment, importPayments, listPayments, reversePayment,
-    camUpload, arrearsCheck, listReceiptRequests, requestReceipt, decideReceiptRequest, decideManyReceiptRequests, documentDispatches,
+    camUpload, arrearsCheck, emailReportNow, listReceiptRequests, requestReceipt, decideReceiptRequest, decideManyReceiptRequests, documentDispatches,
     listVendors, addVendor, addVendorBill, listVendorBills, approveVendorBill,
     bookVendorBillRoute, payVendorBill, remitTdsRoute,
     listBankAccounts, addBankAccount, importStatement, listBankTransactions, matchBankTransaction, reconcile,

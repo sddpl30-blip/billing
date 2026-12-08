@@ -51,6 +51,10 @@ const KNOWN: Record<string, { label: string; treatment: boolean; help: string }>
     label: 'Tax invoice on the due date', treatment: true,
     help: 'On (as before): a bill still unpaid on its due date becomes a tax invoice that day. Off: a tax invoice is issued only when the payment comes. Confirm with the CA first. Takes effect once a second person approves it.',
   },
+  'email.reportTo': {
+    label: 'Report e-mails', treatment: false,
+    help: 'After every PI, tax invoice, receipt approval or re-issue run, a report with a CSV (flat, owner, document no., amount, e-mail, status) goes to these addresses; also a month-end summary. Up to 10, separated by commas. Unset: mvra2026@gmail.com. Takes effect when saved.',
+  },
   'billing.dayOfMonth': { label: 'Billing day of month', treatment: false, help: 'The day of the month the monthly run is scheduled for.' },
 };
 
@@ -92,11 +96,12 @@ const REMINDER_DAYS = 'billing.reminderDaysBefore';
 const TAX_IDENTITY = 'billing.taxIdentityConfirmed';
 const DUE_DATE_CONVERSION = 'billing.dueDateConversion';
 const ROUND_OFF = 'billing.roundOff';
+const REPORT_TO = 'email.reportTo';
 const ROUND_OFF_LABEL: Record<string, string> = {
   ceiling: 'up to the next rupee', nearest: 'to the nearest rupee', 'nearest-half': 'to the nearest 50 paise', none: 'not rounded',
 };
 /** Working settings: they take effect when saved and carry no sign-off. */
-const NO_SIGN_OFF = [ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS];
+const NO_SIGN_OFF = [ARREARS_LABEL, CONVERSION_MODE, REMINDER_DAYS, REPORT_TO];
 
 function describe(key: string, value: unknown): string {
   if (key === TAX_IDENTITY) {
@@ -105,6 +110,9 @@ function describe(key: string, value: unknown): string {
   if (key === ROUND_OFF) {
     const r = (value ?? null) as { method?: string; from?: string } | null;
     return r === null || r.method === undefined ? 'Not rounded' : `Rounded ${ROUND_OFF_LABEL[r.method] ?? r.method}, from ${r.from ?? '?'}`;
+  }
+  if (key === REPORT_TO) {
+    return Array.isArray(value) && value.length > 0 ? value.join(', ') : 'mvra2026@gmail.com (default)';
   }
   if (key === DUE_DATE_CONVERSION) {
     return value === false ? 'Off: a tax invoice only when the payment comes' : 'On: an unpaid bill becomes a tax invoice on its due date';
@@ -156,7 +164,7 @@ export function SettingsSection({ ctx }: { ctx: OfficeContext }) {
   // The two treatments are always listed: absent is a real state with a
   // meaning (no GST; fund credited directly) that someone may need to change.
   const rows: Array<Setting | { key: string; missing: true }> = [
-    ...[GST, FUNDS_THROUGH_INCOME, TAX_IDENTITY, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, DUE_DATE_CONVERSION, ROUND_OFF, REMINDER_DAYS]
+    ...[GST, FUNDS_THROUGH_INCOME, TAX_IDENTITY, ...PAYMENT_TERMS, ARREARS_LABEL, CONVERSION_MODE, DUE_DATE_CONVERSION, ROUND_OFF, REMINDER_DAYS, REPORT_TO]
       .filter(k => !stored.some(s => s.key === k))
       .map(k => ({ key: k, missing: true as const })),
     ...stored,
@@ -246,7 +254,7 @@ export function SettingsSection({ ctx }: { ctx: OfficeContext }) {
             const done = await run(
               `edit:${editingRow.key}`,
               () => putSetting(ctx.client, editingRow.key, value, note),
-              editingRow.key === ARREARS_LABEL ? 'Arrears label date saved. Every screen and new PDF uses it now.' : editingRow.key === CONVERSION_MODE ? 'Saved. It applies to payments recorded from now on.' : `${KNOWN[editingRow.key]?.label ?? editingRow.key} saved. It needs approval by someone else before it takes effect.`,
+              editingRow.key === ARREARS_LABEL ? 'Arrears label date saved. Every screen and new PDF uses it now.' : editingRow.key === CONVERSION_MODE ? 'Saved. It applies to payments recorded from now on.' : editingRow.key === REPORT_TO ? 'Saved. Reports go to these addresses from now on.' : `${KNOWN[editingRow.key]?.label ?? editingRow.key} saved. It needs approval by someone else before it takes effect.`,
             );
             if (done) setEditing(null);
           }}
@@ -297,7 +305,8 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
   const [flag, setFlag] = useState(settingKey === DUE_DATE_CONVERSION ? current !== false : current === true);
   const [text, setText] = useState(
     settingKey === GST || settingKey === FUNDS_THROUGH_INCOME || settingKey === TAX_IDENTITY ? ''
-      : current === undefined ? '' : typeof current === 'string' ? current : JSON.stringify(current),
+      : current === undefined ? '' : typeof current === 'string' ? current
+      : settingKey === REPORT_TO && Array.isArray(current) ? current.join(', ') : JSON.stringify(current),
   );
   const [note, setNote] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
@@ -332,6 +341,13 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
       return { method: roundMethod, from: roundFrom.trim() };
     }
     if (settingKey === 'billing.invoicePrefix') return text.trim();
+    if (settingKey === REPORT_TO) {
+      const list = text.split(/[\s,;]+/).map(x => x.trim()).filter(x => x !== '');
+      if (list.length === 0 || list.length > 10 || list.some(x => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x))) {
+        throw new Error('Enter up to 10 e-mail addresses, separated by commas.');
+      }
+      return list;
+    }
     if (settingKey === CONVERSION_MODE) {
       if (text !== 'immediate' && text !== 'approval' && text !== 'on-release') throw new Error('Choose immediate, approval or on release.');
       return text;
@@ -362,7 +378,7 @@ function EditSettingDialog({ settingKey, current, busy, onClose, onSubmit }: {
     <FormDialog
       id="gov-edit-setting"
       title={`Edit ${label}`}
-      intro={NO_SIGN_OFF.includes(settingKey) ? (settingKey === ARREARS_LABEL ? 'A label only; it takes effect when saved. Nothing posted, owed or due changes.' : 'Takes effect when saved, for payments recorded from then on.') : 'Saving records the value unapproved and drops any earlier sign-off. Someone else with approval rights then approves it.'}
+      intro={NO_SIGN_OFF.includes(settingKey) ? (settingKey === ARREARS_LABEL ? 'A label only; it takes effect when saved. Nothing posted, owed or due changes.' : settingKey === REPORT_TO ? 'Takes effect when saved: the next report goes to these addresses.' : 'Takes effect when saved, for payments recorded from then on.') : 'Saving records the value unapproved and drops any earlier sign-off. Someone else with approval rights then approves it.'}
       submitLabel={NO_SIGN_OFF.includes(settingKey) ? 'Save' : 'Save for approval'}
       busy={busy}
       onClose={onClose}
