@@ -17,6 +17,8 @@ import { badRequest, conflict } from './http';
 import type { GstTreatment } from './posting';
 import { ARREARS_LABEL_DEFAULT } from '../../src/accounting/billLabel';
 import type { AreaBasis, MaintenanceRate } from '../../src/accounting/rates';
+import { ROUND_OFF_METHODS, type RoundOffRule } from '../../src/accounting/roundOff';
+import { canonicalPeriod } from '../../src/accounting/clock';
 
 export interface SettingRow {
   readonly key: string;
@@ -109,7 +111,13 @@ export const SETTING_KEYS = {
   TAX_IDENTITY_CONFIRMED: 'billing.taxIdentityConfirmed',
   QUICK_MESSAGES: 'email.quickMessages',
   AUTO_CYCLE: 'billing.autoCycle',
+  DUE_DATE_CONVERSION: 'billing.dueDateConversion',
+  ROUND_OFF: 'billing.roundOff',
+  REPORT_TO: 'email.reportTo',
 } as const;
+
+/** Where run reports go until the committee sets its own list. */
+export const DEFAULT_REPORT_TO: readonly string[] = ['mvra2026@gmail.com'];
 
 /**
  * The per-member GST exemption when the setting does not name one: ₹7,500 a
@@ -269,6 +277,31 @@ export async function reminderDaysBefore(tx: Queryable, societyId: string): Prom
  * second person. Until then every tax invoice e-mail is held, so no owner
  * receives an invoice carrying a placeholder registration.
  */
+/**
+ * How bill totals are rounded, and from which month: only once a second
+ * person has approved it, since it changes what owners are billed. Unset,
+ * unapproved or malformed: not rounded.
+ */
+export async function roundOffRule(tx: Queryable, societyId: string): Promise<RoundOffRule | null> {
+  const row = await readOne(tx, societyId, SETTING_KEYS.ROUND_OFF);
+  if (row === null || !row.approved) return null;
+  const v = row.value as { method?: unknown; from?: unknown } | null;
+  if (v === null || typeof v !== 'object') return null;
+  const method = ROUND_OFF_METHODS.find(m => m === v.method);
+  const from = typeof v.from === 'string' ? canonicalPeriod(v.from) : null;
+  return method === undefined || from === null ? null : { method, from };
+}
+
+/**
+ * Whether an unpaid bill becomes a tax invoice on its due date. On unless the
+ * committee switched it off and a second person approved that: an unapproved
+ * "off" changes nothing, since it moves when GST falls due.
+ */
+export async function dueDateConversionOn(tx: Queryable, societyId: string): Promise<boolean> {
+  const row = await readOne(tx, societyId, SETTING_KEYS.DUE_DATE_CONVERSION);
+  return !(row?.value === false && row.approved);
+}
+
 export async function taxIdentityConfirmed(tx: Queryable, societyId: string): Promise<boolean> {
   const row = await readOne(tx, societyId, SETTING_KEYS.TAX_IDENTITY_CONFIRMED);
   return row?.value === true && row.approved;
@@ -279,6 +312,18 @@ export async function taxIdentityConfirmed(tx: Queryable, societyId: string): Pr
  * convenience, not a treatment, so no sign-off. The default list until the
  * office saves its own.
  */
+/**
+ * The addresses run reports and the month-end summary go to. A working
+ * setting (no sign-off): the committee's own list, or the default. An empty
+ * list saved on purpose means no reports.
+ */
+export async function reportRecipients(tx: Queryable, societyId: string): Promise<string[]> {
+  const row = await readOne(tx, societyId, SETTING_KEYS.REPORT_TO);
+  const value = row?.value;
+  if (!Array.isArray(value)) return [...DEFAULT_REPORT_TO];
+  return value.filter((x): x is string => typeof x === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x.trim())).map(x => x.trim());
+}
+
 export async function quickMessages(tx: Queryable, societyId: string, defaults: readonly string[]): Promise<string[]> {
   const row = await readOne(tx, societyId, SETTING_KEYS.QUICK_MESSAGES);
   const value = row?.value;

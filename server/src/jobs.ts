@@ -24,7 +24,7 @@ import { convertToTaxInvoice } from './posting';
 import { alignDueDatesOnRelease, runBilling } from './billing';
 import { settleAdvanceFor } from './advances';
 import { generateDocument } from './documents';
-import { conversionMode, gstTreatment, invoicePrefix } from './settings';
+import { conversionMode, dueDateConversionOn, gstTreatment, invoicePrefix } from './settings';
 import { issueForPeriod } from './taxInvoiceIssue';
 import { ownerMailSql } from './contactEmails';
 import { audit } from './audit';
@@ -111,6 +111,9 @@ const dueDateConversion: Handler = async (job, ctx) => {
   const societyId = job.societyId;
   if (societyId === null) throw new Error('a conversion job must name a society');
   const on = typeof job.payload.on === 'string' ? job.payload.on : ctx.now();
+  if (!(await dueDateConversionOn(ctx.pool, societyId))) {
+    return { summary: { converted: [], refused: [], off: 'Due-date conversion is switched off in Settings: a tax invoice is issued only on payment.' } };
+  }
 
   const due = await ctx.pool.query<{ id: string; proforma_no: string }>(
     `SELECT id, proforma_no FROM billing_documents

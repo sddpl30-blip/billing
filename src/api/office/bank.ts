@@ -77,6 +77,8 @@ export interface ReceiptSummary {
   readonly amountPaise: number;
   readonly method: string;
   readonly instrumentRef: string | null;
+  /** Set once the receipt is reversed: it stays listed but settles nothing. */
+  readonly reversed?: { readonly on: string; readonly reason: string | null } | null;
 }
 
 export type MatchTarget =

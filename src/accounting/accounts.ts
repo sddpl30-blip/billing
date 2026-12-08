@@ -70,6 +70,7 @@ export const A = {
   INC_REIMBURSEMENT: '4040',
   INC_OTHER_RECEIPTS: '4050',
   INC_LATE_INTEREST: '4060',
+  INC_ROUND_OFF: '4070',
 
   // --- Expenditure ---
   EXP_WATER: '5000',
@@ -114,6 +115,7 @@ export const CHART: readonly Account[] = [
   { code: A.INC_REIMBURSEMENT, name: 'Reimbursable expense recoveries', cls: 'income', group: 'Reimbursable expenses' },
   { code: A.INC_OTHER_RECEIPTS, name: 'Other receipts', cls: 'income', group: 'Other receipts' },
   { code: A.INC_LATE_INTEREST, name: 'Late payment interest', cls: 'income', group: 'Maintenance charges' },
+  { code: A.INC_ROUND_OFF, name: 'Round off', cls: 'income', group: 'Maintenance charges', note: 'The few paise a bill total is rounded by (billing.roundOff). Negative when rounded down.' },
 
   { code: A.EXP_WATER, name: 'Water supply', cls: 'expenditure', group: 'Utilities' },
   { code: A.EXP_SECURITY, name: 'Security services', cls: 'expenditure', group: 'Establishment' },
@@ -188,13 +190,24 @@ export const LATE_INTEREST_HEAD: ReceiptHeadSpec = {
   income: A.INC_LATE_INTEREST,
 };
 
+/**
+ * The round off on a bill's total: never taxable, a few paise, negative when
+ * the total was rounded down. Raised by the server only (billing.roundOff).
+ */
+export const ROUND_OFF_HEAD: ReceiptHeadSpec = {
+  key: 'roundoff',
+  label: 'Round off',
+  income: A.INC_ROUND_OFF,
+};
+
 /** Keys of the bill-line heads, as a union so a typo will not typecheck. */
 export type ReceiptHead =
   | 'maintenance' | 'sinking' | 'festival' | 'rental' | 'reimbursement' | 'other'
-  | 'late-interest';
+  | 'late-interest' | 'roundoff';
 
 export function receiptHead(key: ReceiptHead): ReceiptHeadSpec {
   if (key === LATE_INTEREST_HEAD.key) return LATE_INTEREST_HEAD;
+  if (key === ROUND_OFF_HEAD.key) return ROUND_OFF_HEAD;
   const found = RECEIPT_HEADS.find(h => h.key === key);
   if (!found) throw new Error(`Unknown receipt head "${key}"`);
   return found;

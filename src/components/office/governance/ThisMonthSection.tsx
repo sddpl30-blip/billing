@@ -230,15 +230,32 @@ export function ThisMonthSection({ ctx }: { ctx: OfficeContext }) {
         </ul>
       </Card>
 
-      <Card title="How to (monthly checklist)">
-        <ol className="list-decimal ml-5 text-sm space-y-1">
-          <li>1st of the month: bills are drafted (automatically when the cycle is on). Check amounts on the Billing screen.</li>
-          <li>Treasurer: press <strong>Approve</strong> here. Approved bills are released and e-mailed to owners.</li>
-          <li>Payments come in: each paid bill becomes a tax invoice. On the due date the rest become tax invoices.</li>
-          <li>Tax invoices are e-mailed (once &quot;Tax identity confirmed&quot; is approved in Settings &amp; GST).</li>
-          <li>Secretary: clear the <strong>E-mail problems</strong> list (fix address → Resend).</li>
-          <li>A mistake on issued invoices (address, prefix): Tax invoices → Re-issue (dry run, sample, run), then send with the message on top.</li>
-        </ol>
+      <ReportNowCard ctx={ctx} period={asked} />
+
+      <Card title="Monthly checklist">
+        <div className="grid md:grid-cols-2 gap-4 text-sm" data-testid="monthly-checklist">
+          <div>
+            <p className="text-xs font-bold uppercase tracking-wider text-[var(--mv-muted)] mb-1">Secretary (prepares)</p>
+            <ol className="list-decimal ml-5 space-y-1">
+              <li>By the 1st: check rates and GST in <strong>Rates</strong> / <strong>Settings &amp; GST</strong>; new owners and e-mails in <strong>Flats &amp; owners</strong>.</li>
+              <li>1st: bills are drafted (automatically when the cycle is on), or upload them from <strong>Bills from a sheet</strong>.</li>
+              <li>Bank statement or payment sheet: upload in <strong>Receipts</strong> → it goes to the Treasurer for approval.</li>
+              <li>Clear the <strong>E-mail problems</strong> list (fix address → Resend).</li>
+              <li>Read the report e-mails (who got it, who did not, why) and act on the &quot;not sent&quot; lines.</li>
+            </ol>
+          </div>
+          <div>
+            <p className="text-xs font-bold uppercase tracking-wider text-[var(--mv-muted)] mb-1">Treasurer (approves)</p>
+            <ol className="list-decimal ml-5 space-y-1">
+              <li>Check the drafts on the Billing screen, then press <strong>Approve</strong> here: bills are released and e-mailed.</li>
+              <li><strong>Receipts</strong> → waiting for approval: check against the bank, then <strong>Approve all</strong>.</li>
+              <li>Approve any setting or rate change waiting in <strong>Settings &amp; GST</strong> (you cannot approve your own).</li>
+              <li>Tax invoices: issued on payment (and on the due date if that setting is on); e-mailed once &quot;Tax identity confirmed&quot; is approved.</li>
+              <li>Month end: read the summary e-mail (billed, collected, still owed); compare with the bank.</li>
+            </ol>
+          </div>
+        </div>
+        <p className="text-xs text-[var(--mv-muted)] mt-2">Anything that changes money or the books needs two people: one prepares, a different one approves. A mistake on issued invoices: Tax invoices → Re-issue (dry run, sample, run).</p>
       </Card>
     </div>
   );
@@ -276,5 +293,35 @@ function ProblemRow({ ctx, problem, onDone }: { ctx: OfficeContext; problem: Ema
         <Button disabled={busy} onClick={() => { void act(false); }}>{busy ? 'Sending…' : 'Resend'}</Button>
       </div>
     </li>
+  );
+}
+
+/** Sends the committee's report e-mail (with CSV) for the month on demand. */
+function ReportNowCard({ ctx, period }: { ctx: OfficeContext; period: string }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+  if (!ctx.can('report.read')) return null;
+  const send = async (kind: 'proforma' | 'tax-invoice' | 'month-end'): Promise<void> => {
+    setBusy(true); setResult(null);
+    try {
+      const r = await ctx.client.post<{ sentTo: string[]; failed: string[] }>('/api/reports/email-now', { period, kind });
+      setResult(r.sentTo.length > 0 ? `Sent to ${r.sentTo.join(', ')}.${r.failed.length > 0 ? ` Not sent to ${r.failed.join(', ')}.` : ''}` : `Not sent${r.failed.length > 0 ? ` (to ${r.failed.join(', ')})` : ''}.`);
+    } catch (err) {
+      setResult(refusalOf(err));
+    } finally { setBusy(false); }
+  };
+  return (
+    <Card title="Report e-mail">
+      <p className="text-xs text-[var(--mv-muted)] mb-2">
+        A report with a CSV (flat, owner, document no., amount, e-mail, status, reason) goes out after each run on its own.
+        Send one now for {period}. The addresses are in Settings &amp; GST → Report e-mails.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={busy} onClick={() => { void send('proforma'); }}>E-mail PI report</Button>
+        <Button disabled={busy} onClick={() => { void send('tax-invoice'); }}>E-mail tax invoice report</Button>
+        <Button disabled={busy} onClick={() => { void send('month-end'); }}>E-mail month summary</Button>
+      </div>
+      {result !== null && <p className="text-xs mt-2" data-testid="report-now-result">{result}</p>}
+    </Card>
   );
 }

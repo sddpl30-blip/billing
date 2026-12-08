@@ -18,10 +18,11 @@
 import { formatRupees } from '../../src/accounting/money';
 import { areaCharge, type AreaBasis, type MaintenanceRate } from '../../src/accounting/rates';
 import { gstOnContribution } from '../../src/accounting/transactions';
+import { roundOffApplies, roundOffPaise, type RoundOffRule } from '../../src/accounting/roundOff';
 import type { Queryable } from './pg';
 import { allocateNumber } from './series';
 import { HttpError, badRequest, conflict } from './http';
-import { fundTreatment } from './settings';
+import { fundTreatment, roundOffRule } from './settings';
 
 /** Account codes, matching the engine's chart. */
 export const A = {
@@ -45,6 +46,7 @@ export const A = {
   INC_REIMBURSEMENT: '4040',
   INC_OTHER: '4050',
   INC_LATE_INTEREST: '4060',
+  INC_ROUND_OFF: '4070',
 } as const;
 
 export interface Leg {
@@ -342,7 +344,7 @@ export async function openForAllocation(
 // --- business transactions -------------------------------------------------
 
 export interface BillLine {
-  readonly head: 'maintenance' | 'sinking' | 'festival' | 'rental' | 'reimbursement' | 'other';
+  readonly head: 'maintenance' | 'sinking' | 'festival' | 'rental' | 'reimbursement' | 'other' | 'roundoff';
   readonly amount: number;
   readonly taxable: boolean;
 }
@@ -366,7 +368,24 @@ export function creditAccountForHead(head: BillLine['head'], throughIncome: bool
     case 'rental': return A.INC_RENTAL;
     case 'reimbursement': return A.INC_REIMBURSEMENT;
     case 'other': return A.INC_OTHER;
+    case 'roundoff': return A.INC_ROUND_OFF;
   }
+}
+
+/**
+ * A bill's lines with the round off set for its total: any earlier round-off
+ * line is dropped and, where the rule covers the month and the total is not
+ * already on the step, one non-taxable 'roundoff' line is appended. The tax is
+ * worked out on the other lines, so GST never moves.
+ */
+export function withRoundOff(
+  lines: readonly BillLine[], gst: GstTreatment, rule: RoundOffRule | null, period: string,
+): BillLine[] {
+  const base = lines.filter(l => l.head !== 'roundoff');
+  if (!roundOffApplies(rule, period) || rule === null) return base;
+  const total = base.reduce((sum, l) => sum + l.amount, 0) + computeBillTax(base, gst).total;
+  const amount = roundOffPaise(total, rule.method);
+  return amount === 0 ? base : [...base, { head: 'roundoff', amount, taxable: false }];
 }
 
 export interface GstTreatment {
@@ -484,6 +503,8 @@ export async function convertToTaxInvoice(
     because: 'payment-received' | 'due-date-reached' | 'manual';
     postedBy: string | null; postedByLabel: string;
     gst: GstTreatment; invoicePrefix: string;
+    /** The approved round-off rule, to keep a bill's round off on the step. */
+    roundOff?: RoundOffRule | null;
   },
 ): Promise<ConvertResult> {
   const found = await tx.query<{
@@ -524,11 +545,34 @@ export async function convertToTaxInvoice(
   );
   if (lineRows.rows.length === 0) throw badRequest('That document has no lines.');
 
-  const lines: BillLine[] = lineRows.rows.map(r => ({
+  const stored: BillLine[] = lineRows.rows.map(r => ({
     head: r.head as BillLine['head'],
     amount: Number(r.amount),
     taxable: r.taxable === 't' || r.taxable === 'true',
   }));
+
+  // A bill raised with a round off keeps one, worked out again in case the
+  // tax moved, so the tax invoice total is still on the step and matches what
+  // the owner was asked to pay. A bill raised without one never gains one
+  // here: its owner may already have paid the unrounded figure.
+  let lines = stored;
+  const storedRoundOff = stored.find(l => l.head === 'roundoff');
+  const rule = storedRoundOff === undefined ? null
+    : input.roundOff !== undefined ? input.roundOff : await roundOffRule(tx, input.societyId);
+  if (storedRoundOff !== undefined && rule !== null && roundOffApplies(rule, doc.period)) {
+    lines = withRoundOff(stored, input.gst, rule, doc.period);
+    const fresh = lines.find(l => l.head === 'roundoff');
+    if (fresh?.amount !== storedRoundOff.amount) {
+      await tx.query(`DELETE FROM billing_document_lines WHERE document_id = $1 AND head = 'roundoff'`, [input.documentId]);
+      if (fresh !== undefined) {
+        await tx.query(
+          `INSERT INTO billing_document_lines (document_id, head, amount, taxable, position)
+           SELECT $1, 'roundoff', $2, false, COALESCE(max(position), -1) + 1 FROM billing_document_lines WHERE document_id = $1`,
+          [input.documentId, fresh.amount],
+        );
+      }
+    }
+  }
 
   const tax = computeBillTax(lines, input.gst);
   const net = lines.reduce((sum, l) => sum + l.amount, 0);
@@ -578,12 +622,13 @@ export async function convertToTaxInvoice(
     },
   ];
   for (const line of lines) {
+    // A round off taken off the total (negative) is a debit; every other line is income.
     legs.push({
       accountCode: creditAccountForHead(line.head, throughIncome),
-      debit: 0,
-      credit: line.amount,
+      debit: line.amount < 0 ? -line.amount : 0,
+      credit: line.amount < 0 ? 0 : line.amount,
       docRef: taxInvoiceNo,
-      memo: line.head,
+      memo: line.head === 'roundoff' ? 'round off' : line.head,
     });
   }
   if (tax.cgst > 0) legs.push({ accountCode: A.CGST_OUTPUT, debit: 0, credit: tax.cgst, docRef: taxInvoiceNo });

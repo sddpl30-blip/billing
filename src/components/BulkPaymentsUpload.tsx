@@ -28,6 +28,7 @@ interface Result {
   readonly totalPaise: number;
   readonly lines: readonly Line[];
   readonly recorded: ReadonlyArray<{ line: number; flatNo: string; receiptNo: string }> | null;
+  readonly requested?: ReadonlyArray<{ line: number; flatNo: string; id: string }> | null;
   readonly note: string;
 }
 
@@ -52,6 +53,8 @@ export function BulkPaymentsUpload({ client, onRecorded, toast }: {
   const [result, setResult] = useState<Result | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  // Maker-checker by default: each line waits for the treasurer's approval.
+  const [forApproval, setForApproval] = useState(true);
 
   const pick = async (file: File | null) => {
     setResult(null); setProblem(null);
@@ -59,16 +62,16 @@ export function BulkPaymentsUpload({ client, onRecorded, toast }: {
     try {
       const text = await file.text();
       setCsv(text); setFileName(file.name); setKey(newKey());
-      await check(text);
+      await check(text, forApproval);
     } catch {
       setProblem('The file could not be read. Save it as CSV and try again.');
     }
   };
 
-  const check = async (text: string) => {
+  const check = async (text: string, asRequests: boolean) => {
     setBusy(true); setProblem(null);
     try {
-      setResult(await client.post<Result>('/api/payments/import', { csv: text, confirm: false }));
+      setResult(await client.post<Result>('/api/payments/import', { csv: text, confirm: false, asRequests }));
     } catch (err) {
       setProblem(err instanceof Error ? err.message : 'The file could not be checked.');
     } finally {
@@ -81,7 +84,7 @@ export function BulkPaymentsUpload({ client, onRecorded, toast }: {
     setBusy(true); setProblem(null);
     try {
       const done = await client.post<Result>(
-        '/api/payments/import', { csv, confirm: true }, { idempotencyKey: key },
+        '/api/payments/import', { csv, confirm: true, asRequests: forApproval, fileName }, { idempotencyKey: key },
       );
       setResult(done);
       toast(done.note);
@@ -100,7 +103,7 @@ export function BulkPaymentsUpload({ client, onRecorded, toast }: {
     URL.revokeObjectURL(url);
   };
 
-  const ready = result !== null && result.recorded === null && result.problems === 0;
+  const ready = result !== null && result.recorded === null && (result.requested ?? null) === null && result.problems === 0;
 
   return (
     <section className="mt-5 pt-5 border-t border-[var(--mv-border)] space-y-3 text-left" aria-labelledby="bulk-pay-title">
@@ -116,6 +119,11 @@ export function BulkPaymentsUpload({ client, onRecorded, toast }: {
         A CSV with flat number, amount, date, mode (UPI, NEFT, cheque, cash…) and reference. It is checked first;
         nothing is recorded until every line is right.
       </p>
+      <label className="flex items-start gap-2 text-[11px] text-[var(--mv-ink)]">
+        <input type="checkbox" checked={forApproval} className="mt-0.5 accent-[var(--mv-accent)]"
+          onChange={e => { setForApproval(e.target.checked); setResult(null); if (csv !== null) void check(csv, e.target.checked); }} />
+        <span>Send to the Treasurer for approval (recommended). Untick to record straight away, if you may.</span>
+      </label>
       <label className="block">
         <span className="sr-only">Choose a payments CSV</span>
         <input
@@ -142,6 +150,7 @@ export function BulkPaymentsUpload({ client, onRecorded, toast }: {
               <tbody>
                 {result.lines.map(l => {
                   const receipt = result.recorded?.find(r => r.line === l.line);
+                  const waiting = result.requested?.find(r => r.line === l.line);
                   return (
                     <tr key={l.line} className={`border-t border-[var(--mv-border)] ${l.problems.length > 0 ? 'bg-red-50' : ''}`}>
                       <td className="p-1.5 whitespace-nowrap">{l.line}</td>
@@ -154,6 +163,8 @@ export function BulkPaymentsUpload({ client, onRecorded, toast }: {
                           ? <span className="text-red-700">{l.problems.join('; ')}</span>
                           : receipt !== undefined
                             ? <span className="text-[#166534] font-bold">{receipt.receiptNo}</span>
+                            : waiting !== undefined
+                            ? <span className="text-[var(--mv-accent)] font-bold">waiting for approval</span>
                             : <span className="text-[var(--mv-muted)]">ready</span>}
                       </td>
                     </tr>
@@ -169,7 +180,7 @@ export function BulkPaymentsUpload({ client, onRecorded, toast }: {
               disabled={busy}
               className="w-full py-2.5 bg-[var(--mv-accent)] text-white rounded-xl text-xs font-bold disabled:opacity-60"
             >
-              Record {result.checked} receipt{result.checked === 1 ? '' : 's'} ({formatRupees(result.totalPaise)})
+              {forApproval ? 'Send' : 'Record'} {result.checked} receipt{result.checked === 1 ? '' : 's'} ({formatRupees(result.totalPaise)}){forApproval ? ' for approval' : ''}
             </button>
           )}
           {result.problems > 0 && (

@@ -24,7 +24,7 @@ import { runBilling } from './billing';
 import { emailTaxInvoice } from './taxInvoiceMail';
 import { HANDLERS, releaseApproved, sendQueuedEmails } from './jobs';
 import { issueForPeriod } from './taxInvoiceIssue';
-import { SETTING_KEYS, conversionMode, gstTreatment, taxIdentityConfirmed } from './settings';
+import { SETTING_KEYS, conversionMode, dueDateConversionOn, gstTreatment, taxIdentityConfirmed } from './settings';
 import { periodLabel, periodToIso } from '../../src/accounting/clock';
 import type { PgPool, Queryable } from './pg';
 import type { Logger } from './logger';
@@ -178,7 +178,10 @@ export async function advanceCycle(
       WHERE society_id = $1 AND state IN ('approved', 'released') AND due_on <= $2::date AND opening_batch_id IS NULL`,
     [societyId, options.today],
   )).rows.map(r => r.period).filter(p => covered(auto, p));
-  if (duePeriods.length > 0 && gst.chargeGst && !gst.approved) {
+  const dueDateOn = await dueDateConversionOn(pool, societyId);
+  if (!dueDateOn) {
+    // Switched off in Settings: a tax invoice is issued only when the payment comes.
+  } else if (duePeriods.length > 0 && gst.chargeGst && !gst.approved) {
     notConverted.push({ proformaNo: '—', why: 'The GST treatment is not signed off, so no tax invoice can be issued.' });
   } else {
     for (const p of duePeriods) {

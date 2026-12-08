@@ -1754,6 +1754,49 @@ await check('a release to a flat with no owner on record emails nobody', async (
   }
 });
 
+await check('the committee report e-mail goes to the report addresses with a CSV', async () => {
+  const withEmail = buildApp({ ...process.env, PORT: '0' }, {
+    runWorker: false, email: workingEmailProvider,
+  });
+  try {
+    const { port: emailPort } = await withEmail.listen();
+    const client = new Client(`http://127.0.0.1:${emailPort}`);
+    await client.signIn(`treasurer@${domain}`, PASSWORD);
+
+    // Unset, the report goes to the association's own address.
+    psql(`DELETE FROM society_settings WHERE society_id = '${fixture.societyId}' AND key = 'email.reportTo';`);
+    const before = sentMessages.length;
+    const r = await client.post('/api/reports/email-now', { period, kind: 'proforma' });
+    equal(r.status, 200, 'status');
+    equal(JSON.stringify(r.body.sentTo), JSON.stringify(['mvra2026@gmail.com']), 'default recipient');
+    const mail = sentMessages[sentMessages.length - 1];
+    equal(sentMessages.length, before + 1, 'one report message');
+    matches(mail.subject, /^\[Report\] Proforma invoices \(PI\) for Jul 2026/, 'subject');
+    equal(mail.attachments.length, 1, 'one attachment');
+    const csv = mail.attachments[0].body.toString('utf8');
+    matches(csv, /^"flat","owner","document no\.","amount \(Rs\)","e-mail","status","reason"/, 'CSV header');
+    const a102 = csv.split('\r\n').find(l => l.startsWith('"A-102"')) ?? '';
+    matches(a102, /^"A-102","[^"]*","[^"]+","[0-9.]+","owner\.a102@[^"]+","sent"/, 'A-102 was e-mailed');
+    matches(csv, /"C-301",[^\n]*"no e-mail address"|"C-301",[^\n]*"not sent/, 'C-301 did not get it, and says so');
+
+    // Bad lists are refused; a good one is used as given, lower-cased.
+    const sec = new Client(`http://127.0.0.1:${emailPort}`);
+    await sec.signIn(`secretary@${domain}`, PASSWORD);
+    const bad = await sec.put('/api/settings/email.reportTo', { value: 'not-an-address' });
+    equal(bad.status, 400, 'a bad address is refused');
+    const set = await sec.put('/api/settings/email.reportTo', { value: 'One@Example.test, two@example.test' });
+    equal(set.status, 200, 'the list is saved');
+    const sum = await client.post('/api/reports/email-now', { period, kind: 'month-end' });
+    equal(JSON.stringify(sum.body.sentTo), JSON.stringify(['one@example.test', 'two@example.test']), 'both addresses');
+    matches(sentMessages[sentMessages.length - 1].text, /Bills for Jul 2026: \d+, Rs [0-9.]+\./, 'month summary lines');
+    const audit = psql(`SELECT count(*) FROM audit_log WHERE society_id = '${fixture.societyId}' AND action = 'report.email';`);
+    equal(Number(audit.out) >= 2, true, 'each report is in the audit trail');
+  } finally {
+    psql(`DELETE FROM society_settings WHERE society_id = '${fixture.societyId}' AND key = 'email.reportTo';`);
+    await withEmail.close();
+  }
+});
+
 // --- cancelling a raised invoice ---------------------------------------------
 
 suite('cancellation');
@@ -2754,7 +2797,13 @@ await check('an office-bearer\'s e-mail or password cannot be changed by the off
   equal(p.status, 409, 'password');
   matches(p.body.message, /Only a resident account/, 'message');
   const e = await secretary.post(`/api/users/${target}/email`, { email: `takeover.${stamp}@${domain}` });
-  equal(e.status, 409, 'email');
+  equal(e.status, 409, 'not the treasurer\'s e-mail');
+  // A manager's mistyped address can be corrected, and it is audited.
+  const mgr = userOf('manager');
+  const fixed = await secretary.post(`/api/users/${mgr.id}/email`, { email: `manager.fixed.${stamp}@${domain}` });
+  equal(fixed.status, 200, `the manager's e-mail ${JSON.stringify(fixed.body).slice(0, 200)}`);
+  equal((await secretary.post(`/api/users/${mgr.id}/password`, { password: 'manager-password-9' })).status, 409, 'but never their password');
+  equal((await secretary.post(`/api/users/${mgr.id}/email`, { email: mgr.email })).status, 200, 'and back');
 });
 
 await check('nor the secretary\'s own, and only the secretary may use these', async () => {
@@ -4743,7 +4792,7 @@ await check('unsent bills, flats, owners and pending rates can be corrected in p
   equal(moved.status, 200, `moved ${JSON.stringify(moved.body).slice(0, 300)}`);
   equal(moved.body.moved, 2, 'both moved');
   equal(psql(`SELECT period || ' ' || proforma_no FROM billing_documents WHERE id = '${docA.documentId}';`).out, `Oct 2026 ${docA.proformaNo}`, 'period moved, number kept');
-  equal((await oSecretary.post('/api/billing/periods/Oct%202026/change-month', { to: 'Nov 2026', reason: 'x' })).status, 403, 'the secretary may not');
+  equal((await oTreasurer.post('/api/billing/periods/Oct%202026/change-month', { to: 'Nov 2026', reason: 'x' })).status, 403, 'the approver may not (the maker corrects, the treasurer approves)');
 
   // An approved bill goes back to draft for approval again.
   const approved = await oTreasurer.post(`/api/billing/documents/${docB.documentId}/approve`, { on: '2026-10-05' });
@@ -5201,10 +5250,55 @@ await check('a receipt is added and then reversed, each needing a different pers
   const list = (await oTreasurer.get('/api/receipt-requests')).body;
   truthy(list.requests.some(r => r.kind === 'reverse' && r.decision === 'approved' && r.reason === rev.reason), 'the history is kept');
   equal(oCount(`SELECT count(*) FROM payments WHERE flat_id = '${flat.id}' AND receipt_no = '${pay.receiptNo}';`), 1, 'the receipt row is not deleted');
+  const shown = (await oTreasurer.get('/api/payments')).body.payments.find(p => p.id === pay.id);
+  equal(shown.reversed?.on, '2026-10-30', 'the list says when it was reversed');
+  equal(shown.reversed?.reason, rev.reason, 'and why');
+  equal(shown.allocations.length, 0, 'a reversed receipt settles nothing');
+  equal(oCount(`SELECT COALESCE(sum(jp.debit - jp.credit), 0) FROM journal_postings jp JOIN journal_entries e ON e.id = jp.entry_id
+     WHERE jp.account_code = '1000' AND e.id IN (SELECT posted_entry_id FROM payments WHERE id = '${pay.id}'
+        UNION SELECT reversed_by FROM journal_entries WHERE id = (SELECT posted_entry_id FROM payments WHERE id = '${pay.id}'));`), 0, 'the bank is back where it was');
+  const snap = await oTreasurer.get('/api/books/snapshot');
+  equal(snap.status, 200, 'the books load');
+  const entries = snap.body.snapshot?.entries ?? snap.body.entries ?? [];
+  const bank = entries.filter(e => e.reversalOf !== undefined || e.reversedBy !== undefined)
+    .flatMap(e => (e.postings ?? []).filter(p => (p.accountCode ?? p.a) === '1000').map(p => (p.debit ?? p.d) - (p.credit ?? p.c)));
+  equal(bank.reduce((a, b) => a + b, 0), 0, `the dashboard's bank figure nets the reversal out ${JSON.stringify(bank)}`);
+  const pdf = await fetch(`${base}/api/payments/${pay.id}/pdf`, {
+    headers: { Cookie: [...oTreasurer.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+  });
+  equal(pdf.status, 200, 'the receipt PDF still prints');
+  matches(Buffer.from(await pdf.arrayBuffer()).toString('latin1'), /REVERSED on 2026-10-30/, 'stamped as reversed');
   equal(oCount(`SELECT count(*) FROM receipt_requests WHERE society_id = '${oFixture.societyId}' AND decision = 'approved';`), 2, 'both decisions are on record');
   const rejected = await oSecretary.post('/api/receipt-requests', { ...add, instrumentRef: 'REQ-TEST-2' });
   equal((await oTreasurer.post(`/api/receipt-requests/${rejected.body.id}/decide`, { decision: 'rejected', note: 'Not received' })).status, 200, 'a rejection with a reason');
   equal((await oTreasurer.get('/api/payments')).body.payments.filter(p => p.instrumentRef === 'REQ-TEST-2').length, 0, 'and posts nothing');
+});
+
+await check('a bulk upload can go to the treasurer as requests, approved all at once, and is not taken twice', async () => {
+  const f1 = oFlat('A-101'); const f2 = oFlat('B-101');
+  const tag = `BT${Date.now() % 1_000_000}`;
+  const csv = `flat_no,amount,received_on,method,reference\nA-101,1234.50,03/10/2026,NEFT,${tag}-1\nB-101,2000,04/10/2026,UPI,${tag}-2\n`;
+  const preview = await oSecretary.post('/api/payments/import', { csv, confirm: false, asRequests: true });
+  equal(preview.status, 200, `checked ${JSON.stringify(preview.body).slice(0, 200)}`);
+  equal(preview.body.problems, 0, 'clean');
+  const sent = await oSecretary.post('/api/payments/import', { csv, confirm: true, asRequests: true, fileName: 'oct.csv' }, { 'Idempotency-Key': 'bulk-req-1' });
+  equal(sent.status, 200, `sent ${JSON.stringify(sent.body).slice(0, 300)}`);
+  equal(sent.body.requested.length, 2, 'two requests');
+  equal(oCount(`SELECT count(*) FROM payments WHERE instrument_ref IN ('${tag}-1','${tag}-2');`), 0, 'nothing in the books yet');
+  const again = await oSecretary.post('/api/payments/import', { csv, confirm: false, asRequests: true });
+  equal(again.body.problems, 2, 'the same file again is flagged, line by line');
+  const ids = sent.body.requested.map(r => r.id);
+  const own = await oSecretary.post('/api/receipt-requests/decide-many', { ids, decision: 'approved' });
+  equal(own.status, 403, 'the secretary cannot approve');
+  const done = await oTreasurer.post('/api/receipt-requests/decide-many', { ids, decision: 'approved' });
+  equal(done.status, 200, `approved ${JSON.stringify(done.body).slice(0, 300)}`);
+  equal(done.body.done.length, 2, 'both approved');
+  equal(done.body.remaining, 0, 'none left');
+  equal(oCount(`SELECT count(*) FROM payments WHERE instrument_ref IN ('${tag}-1','${tag}-2');`), 2, 'now two receipts');
+  equal(oCount(`SELECT amount FROM payments WHERE instrument_ref = '${tag}-1';`), 123450, 'for the amount in the file');
+  const twice = await oTreasurer.post('/api/receipt-requests/decide-many', { ids, decision: 'approved' });
+  equal(twice.body.failed.length, 2, 'deciding again is refused per request');
+  void f1; void f2;
 });
 
 suite('flat contact correction and resending a bill');
@@ -6036,6 +6130,119 @@ await check('switched on, the cycle drafts the month on the 1st, reminds the app
   equal(finalNote('Please ignore the previous e-mail sent on [date] for [invoice no.]; it had a wrong address.'),
     'Please ignore the previous e-mail sent; it had a wrong address.', 'unknown placeholders are dropped with their phrase');
   equal(finalNote('Ignore the mail for [invoice no.] of [date].', { invoiceNo: 'MV/1', date: '01.11.2026' }), 'Ignore the mail for MV/1 of 01.11.2026.', 'known ones are filled');
+});
+
+suite('round off');
+
+await check('an approved round off rounds the bill total from its first month on, as its own line, without moving the GST', async () => {
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  let year = 2033; let month = 0;
+  const used = (m, y) => psql(`SELECT count(*) FROM billing_documents WHERE society_id = '${fixture.societyId}' AND period IN ('${MON[m]} ${y}', '${MON[(m + 1) % 12]} ${m === 11 ? y + 1 : y}');`).out !== '0';
+  while (used(month, year)) { month += 1; if (month === 12) { month = 0; year += 1; } }
+  const before = `${MON[month]} ${year}`;
+  const nextM = (month + 1) % 12; const nextY = month === 11 ? year + 1 : year;
+  const period = `${MON[nextM]} ${nextY}`;
+  const firstDay = `${nextY}-${String(nextM + 1).padStart(2, '0')}-01`;
+  const beforeDay = `${year}-${String(month + 1).padStart(2, '0')}-01`;
+
+  equal((await secretary.put('/api/settings/billing.roundOff', { value: { method: 'up', from: period } })).status, 400, 'an unknown method is refused');
+  equal((await secretary.put('/api/settings/billing.roundOff', { value: { method: 'ceiling', from: period.toLowerCase() } })).status, 200, 'the secretary proposes it');
+  // Not yet approved: nothing is rounded.
+  const pending = await manager.post('/api/billing/run', { period: before, issuedOn: beforeDay });
+  equal(pending.status, 201, `billed ${JSON.stringify(pending.body).slice(0, 200)}`);
+  equal(psql(`SELECT count(*) FROM billing_document_lines l JOIN billing_documents d ON d.id = l.document_id WHERE d.society_id = '${fixture.societyId}' AND d.period = '${before}' AND l.head = 'roundoff';`).out, '0', 'no round off before approval, nor before its month');
+  equal((await secretary.post('/api/settings/billing.roundOff/approve', { on: firstDay })).status, 403, 'the proposer cannot approve it');
+  equal((await treasurer.post('/api/settings/billing.roundOff/approve', { on: firstDay })).status, 200, 'the treasurer approves');
+
+  // One flat with an area that gives paise (2,368 sq ft: ₹12,574.08 at ₹4.50 + 18%), restored after.
+  const odd = psql(`SELECT id || '|' || billing_area_sqft FROM flats WHERE society_id = '${fixture.societyId}' AND billing_area_sqft IS NOT NULL ORDER BY flat_no LIMIT 1;`).out.split('|');
+  psql(`UPDATE flats SET billing_area_sqft = 2368.37 WHERE id = '${odd[0]}';`);
+  let run;
+  try { run = await manager.post('/api/billing/run', { period, issuedOn: firstDay }); }
+  finally { psql(`UPDATE flats SET billing_area_sqft = ${odd[1]} WHERE id = '${odd[0]}';`); }
+  equal(run.status, 201, `billed ${JSON.stringify(run.body).slice(0, 200)}`);
+  const rows = psql(`SELECT d.id || '|' || d.gross || '|' || d.estimated_tax || '|' || COALESCE((SELECT l.amount FROM billing_document_lines l WHERE l.document_id = d.id AND l.head = 'roundoff'), 0)
+      || '|' || (SELECT sum(l.amount) FROM billing_document_lines l WHERE l.document_id = d.id AND l.head <> 'roundoff')
+     FROM billing_documents d WHERE d.society_id = '${fixture.societyId}' AND d.period = '${period}';`).out.split('\n').filter(Boolean)
+    .map(r => r.split('|')).map(([id, gross, tax, round, base]) => ({ id, gross: Number(gross), tax: Number(tax), round: Number(round), base: Number(base) }));
+  truthy(rows.length > 0, 'bills were raised');
+  for (const r of rows) {
+    equal(r.gross % 100, 0, `a whole-rupee total (${r.gross})`);
+    equal(r.gross, r.base + r.tax + r.round, 'the total is charges + GST + round off');
+    truthy(r.round >= 0 && r.round < 100, 'ceiling rounds up by less than a rupee');
+  }
+  const rounded = rows.find(r => r.round > 0);
+  truthy(rounded !== undefined, 'at least one bill needed rounding');
+  equal(psql(`SELECT count(*) FROM billing_documents d WHERE d.society_id = '${fixture.societyId}' AND d.period = '${before}' AND d.gross % 100 <> 0 AND EXISTS (SELECT 1 FROM billing_document_lines l WHERE l.document_id = d.id AND l.head = 'roundoff');`).out, '0', 'the earlier month is untouched');
+
+  // Approve and convert one: the tax invoice keeps the round off, posted to 4070.
+  equal((await treasurer.post(`/api/billing/documents/${rounded.id}/approve`, { on: firstDay })).status, 200, 'approved');
+  const pdfFor = async (id) => Buffer.from(await (await fetch(`${base}/api/billing/documents/${id}/pdf`, {
+    headers: { Cookie: [...treasurer.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+  })).arrayBuffer()).toString('latin1');
+  const paise = (n) => `+0.${String(n).padStart(2, '0')}`;
+  truthy((await pdfFor(rounded.id)).includes('Round off'), 'the PI prints a Round off line');
+  truthy((await pdfFor(rounded.id)).includes(paise(rounded.round)), `with its amount ${paise(rounded.round)}`);
+  const conv = await treasurer.post(`/api/billing/documents/${rounded.id}/convert`, { on: firstDay, because: 'manual' });
+  equal(conv.status, 200, `converted ${JSON.stringify(conv.body).slice(0, 200)}`);
+  equal(Number(psql(`SELECT gross FROM billing_documents WHERE id = '${rounded.id}';`).out), rounded.gross, 'the tax invoice total is the PI total');
+  equal(Number(psql(`SELECT sum(p.credit - p.debit) FROM journal_postings p JOIN billing_documents d ON d.posted_entry_id = p.entry_id WHERE d.id = '${rounded.id}' AND p.account_code = '4070';`).out), rounded.round, 'the round off is posted to 4070');
+  truthy((await pdfFor(rounded.id)).includes('Round off'), 'the tax invoice prints it too');
+
+  await secretary.put('/api/settings/billing.roundOff', { value: { method: 'none', from: period } });
+});
+
+suite('bills from a sheet');
+
+await check('bills from a sheet: checked first, several months at once, raised as drafts for the treasurer, never twice', async () => {
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  let year = 2036; let month = 0;
+  const used = (m, y) => psql(`SELECT count(*) FROM billing_documents WHERE society_id = '${fixture.societyId}' AND period IN ('${MON[m]} ${y}', '${MON[(m + 1) % 12]} ${m === 11 ? y + 1 : y}');`).out !== '0';
+  while (used(month, year)) { month += 1; if (month === 12) { month = 0; year += 1; } }
+  const p1 = `${MON[month]} ${year}`; const p2 = `${MON[(month + 1) % 12]} ${month === 11 ? year + 1 : year}`;
+  const flats = psql(`SELECT flat_no FROM flats WHERE society_id = '${fixture.societyId}' AND billing_area_sqft IS NOT NULL AND flat_no <> 'DEMO-1' ORDER BY flat_no LIMIT 2;`).out.split('\n');
+  const bad = `flat_no,month,amount,sqft\n${flats[0]},${p1},,\nNOPE-9,${p1},100,\n${flats[0]},Smarch 2036,100,\n`;
+  const checkedBad = await secretary.post('/api/billing/cam-upload', { csv: bad, confirm: false });
+  equal(checkedBad.status, 200, `checked ${JSON.stringify(checkedBad.body).slice(0, 200)}`);
+  equal(checkedBad.body.problems, 3, 'each bad line is named');
+  equal((await secretary.post('/api/billing/cam-upload', { csv: bad, confirm: true })).status, 409, 'and nothing is raised');
+
+  const csv = `flat_no,month,amount,sqft\n${flats[0]},${p1},10656,\n${flats[1]},${p1},,1500\n${flats[0]},${p2},10656,\n`;
+  const preview = await secretary.post('/api/billing/cam-upload', { csv, confirm: false, issuedOn: '2026-12-08' });
+  equal(preview.body.problems, 0, `clean ${JSON.stringify(preview.body.lines.map(l => l.problems))}`);
+  equal(preview.body.lines[0].maintenancePaise, 1_065_600, 'the amount as given');
+  truthy(preview.body.lines[0].usualTotalPaise !== null, 'with the usual bill beside it');
+  equal(psql(`SELECT count(*) FROM billing_documents WHERE society_id = '${fixture.societyId}' AND period IN ('${p1}','${p2}');`).out, '0', 'the check raises nothing');
+
+  const raised = await secretary.post('/api/billing/cam-upload', { csv, confirm: true, issuedOn: '2026-12-08' });
+  equal(raised.status, 200, `raised ${JSON.stringify(raised.body).slice(0, 300)}`);
+  equal(raised.body.runs.reduce((s, r) => s + r.issued, 0), 3, 'three drafts over two months');
+  const doc = psql(`SELECT d.id FROM billing_documents d JOIN flats f ON f.id = d.flat_id WHERE d.society_id = '${fixture.societyId}' AND d.period = '${p1}' AND f.flat_no = '${flats[0]}';`).out;
+  equal(psql(`SELECT amount FROM billing_document_lines WHERE document_id = '${doc}' AND head = 'maintenance';`).out, '1065600', 'billed at the sheet amount');
+  equal(psql(`SELECT state FROM billing_documents WHERE id = '${doc}';`).out, 'draft', 'a draft');
+  equal((await secretary.post(`/api/billing/documents/${doc}/approve`, { on: '2026-12-08' })).status, 403, 'the uploader cannot approve');
+  equal((await treasurer.post(`/api/billing/documents/${doc}/approve`, { on: '2026-12-08' })).status, 200, 'the treasurer approves');
+  const again = await secretary.post('/api/billing/cam-upload', { csv, confirm: false });
+  equal(again.body.problems, 3, 'the same sheet again: every line is already billed');
+});
+
+await check('the arrears check sets a sheet of dues against the books and changes nothing', async () => {
+  const asAt = '2026-12-31';
+  const books = psql(`SELECT f.flat_no || '|' || COALESCE((SELECT sum(p.debit - p.credit) FROM journal_postings p JOIN journal_entries e ON e.id = p.entry_id
+      WHERE e.society_id = f.society_id AND p.account_code = '1100' AND p.party = f.flat_no AND e.entry_date <= '${asAt}'), 0)
+      - COALESCE((SELECT sum(p.credit - p.debit) FROM journal_postings p JOIN journal_entries e ON e.id = p.entry_id
+      WHERE e.society_id = f.society_id AND p.account_code = '2300' AND p.party = f.flat_no AND e.entry_date <= '${asAt}'), 0)
+    FROM flats f WHERE f.society_id = '${fixture.societyId}' AND f.flat_no <> 'DEMO-1' ORDER BY f.flat_no LIMIT 2;`).out.split('\n').map(r => r.split('|'));
+  const [a, b] = books;
+  const csv = `flat_no,upto_sept_2026\n${a[0]},${(Number(a[1]) / 100).toFixed(2)}\n${b[0]},${(Number(b[1]) / 100 + 10).toFixed(2)}\nNOPE-1,5\n`;
+  const before = psql(`SELECT count(*) FROM journal_entries WHERE society_id = '${fixture.societyId}';`).out;
+  const r = await manager.post('/api/reports/arrears-check', { csv, asAt });
+  equal(r.status, 200, `checked ${JSON.stringify(r.body).slice(0, 200)}`);
+  equal(r.body.lines[0].differencePaise, 0, 'the matching flat matches');
+  equal(r.body.lines[1].differencePaise, -1000, 'the other is ₹10 off, and says so');
+  truthy(r.body.lines[2].problems.length > 0, 'an unknown flat is named');
+  equal(r.body.differ, 1, 'one differs');
+  equal(psql(`SELECT count(*) FROM journal_entries WHERE society_id = '${fixture.societyId}';`).out, before, 'nothing written');
 });
 
 suite('consistency');

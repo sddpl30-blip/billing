@@ -44,7 +44,7 @@ import { issueForPeriod, issueTaxInvoice } from './taxInvoiceIssue';
 import { reissueCandidates, reissueMapping, reissueOne, reissueSample } from './reissue';
 import { payLink } from './residentPay';
 import { DEFAULT_QUICK_MESSAGES, composeHtml, composeText, dottedDate, finalNote } from './emailCompose';
-import { alignDueDatesOnRelease, listDocuments, migrationApplied, runBilling } from './billing';
+import { alignDueDatesOnRelease, listDocuments, migrationApplied, periodBounds, runBilling } from './billing';
 import { cancellationCreditNote, generateDocument } from './documents';
 import { allocateNumber, lockFlatBalance } from './series';
 import { settleAdvanceFor } from './advances';
@@ -53,8 +53,11 @@ import {
   ageing, balanceSheet, collectionSummary, gstSummary, incomeAndExpenditure, memberStatement,
   tdsSummary, trialBalance,
 } from './reports';
+import { ROUND_OFF_METHODS } from '../../src/accounting/roundOff';
+import { CAM_UPLOAD_MAX_BYTES, checkArrears, checkCamUpload } from './camUpload';
 import { SETTING_KEYS, conversionMode, gstTreatment, invoicePrefix, quickMessages, readSettings, taxIdentityConfirmed, writeSetting } from './settings';
 import { BULK_PAYMENTS_MAX_BYTES, checkBulkPayments } from './bulkPayments';
+import { monthSummaryLines, periodReportRows, receiptRequestRows, sendPeriodReport, sendRunReport } from './runReport';
 
 export interface RouteDependencies {
   readonly pool: PgPool;
@@ -607,6 +610,26 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       note: v.text({ max: 500 }).optional(),
     }));
 
+    let value: unknown = input.value;
+    if (ctx.params.key === SETTING_KEYS.ROUND_OFF) {
+      const r = value as { method?: unknown; from?: unknown } | null;
+      if (r === null || typeof r !== 'object' || !ROUND_OFF_METHODS.some(m => m === r.method)
+        || typeof r.from !== 'string' || canonicalPeriod(r.from) === null) {
+        throw badRequest('Round off needs a method (ceiling, nearest, nearest-half or none) and a first month such as "Nov 2026".');
+      }
+      value = { method: r.method, from: canonicalPeriod(r.from) };
+    }
+    if (ctx.params.key === SETTING_KEYS.REPORT_TO) {
+      const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/[\s,;]+/) : null;
+      const cleaned = (list ?? []).map(x => (typeof x === 'string' ? x.trim() : '')).filter(x => x !== '');
+      if (list === null || cleaned.length > 10 || cleaned.some(x => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x))) {
+        throw badRequest('Report e-mails: up to 10 addresses, separated by commas.');
+      }
+      value = [...new Set(cleaned.map(x => x.toLowerCase()))];
+    }
+    if (ctx.params.key === SETTING_KEYS.DUE_DATE_CONVERSION && typeof value !== 'boolean') {
+      throw badRequest('Tax invoice on the due date is on (true) or off (false).');
+    }
     await pool.transaction(async (tx) => {
       // Written without an approval. Approving is a separate call by a
       // different person, which is what keeps "the committee agreed 5%" and
@@ -615,7 +638,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       await writeSetting(tx, {
         societyId: principal.societyId,
         key: ctx.params.key,
-        value: input.value,
+        value: value,
         note: input.note ?? null,
         requestedBy: principal.userId,
       });
@@ -626,11 +649,11 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         action: 'settings.manage',
         subjectTable: 'society_settings',
         subjectId: ctx.params.key,
-        detail: { value: input.value },
+        detail: { value: value },
         requestId: ctx.requestId,
       });
     });
-    return ok({ key: ctx.params.key, value: input.value, approved: false });
+    return ok({ key: ctx.params.key, value: value, approved: false });
   });
 
   const approveSetting = route('POST', '/api/settings/:key/approve', async (ctx) => {
@@ -778,6 +801,99 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
   });
 
   // --- billing -------------------------------------------------------------
+
+  /**
+   * Bills from a sheet (flat, month, amount or area). confirm:false checks
+   * every line and changes nothing; confirm:true, only when every line is
+   * clean, raises each month's bills as drafts in one transaction, the
+   * uploader being the maker and the treasurer the approver.
+   */
+  const camUpload = route('POST', '/api/billing/cam-upload', async (ctx) => {
+    const principal = need(ctx, 'billing.run');
+    const input = ctx.body(v.object({
+      csv: v.string({ min: 1, max: CAM_UPLOAD_MAX_BYTES }),
+      confirm: v.boolean(),
+      issuedOn: v.isoDate().optional(),
+    }));
+    const issuedOn = input.issuedOn ?? today();
+    const outcome = await pool.transaction(async (tx) => {
+      const lines = await checkCamUpload(tx, { societyId: principal.societyId, csv: input.csv });
+      const problems = lines.filter(l => l.problems.length > 0).length;
+      if (!input.confirm || problems > 0) return { lines, problems, runs: null };
+      const byPeriod = new Map<string, Map<string, { maintenancePaise?: number; areaSqft?: number }>>();
+      for (const l of lines) {
+        const period = l.period as string;
+        const overrides = byPeriod.get(period) ?? new Map();
+        overrides.set(l.flatId as string, l.source === 'sqft' ? { areaSqft: l.areaSqft as number } : { maintenancePaise: l.maintenancePaise as number });
+        byPeriod.set(period, overrides);
+      }
+      const runs = [];
+      for (const [period, overrides] of byPeriod) {
+        const run = await runBilling(tx, {
+          societyId: principal.societyId, period, issuedOn, requestedBy: principal.userId,
+          flatIds: [...overrides.keys()], overrides,
+        });
+        runs.push({ period, issued: run.issued.length, skipped: run.skipped, grossPaise: run.totals.gross });
+        await audit(tx, {
+          societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+          action: 'billing.run', subjectTable: 'billing_documents', subjectId: period,
+          detail: { source: 'sheet', issued: run.issued.length, skipped: run.skipped.length, grossPaise: run.totals.gross },
+          requestId: ctx.requestId,
+        });
+      }
+      return { lines, problems, runs };
+    });
+    if (input.confirm && outcome.runs === null) {
+      throw conflict(`${outcome.problems} of ${outcome.lines.length} lines have problems, so no bill was raised. Fix them in the sheet and check it again.`);
+    }
+    const total = outcome.lines.reduce((s, l) => s + (l.totalPaise ?? 0), 0);
+    return ok({
+      checked: outcome.lines.length, problems: outcome.problems, totalPaise: total, lines: outcome.lines, runs: outcome.runs,
+      note: outcome.runs !== null
+        ? `${outcome.runs.reduce((s, r) => s + r.issued, 0)} draft bills raised (${outcome.runs.map(r => `${r.period}: ${r.issued}`).join(', ')}). The treasurer approves them in Billing; nothing is e-mailed or posted until then.`
+        : outcome.problems === 0
+          ? `All ${outcome.lines.length} lines are ready. Nothing has been raised yet.`
+          : `${outcome.problems} line${outcome.problems === 1 ? ' has' : 's have'} a problem. Nothing has been raised.`,
+    });
+  });
+
+  /** A sheet of dues set against the books as at a date. Reads only. */
+  /** Sends the committee's report e-mail now: a month's PIs, its tax invoices, or the month-end summary. */
+  const emailReportNow = route('POST', '/api/reports/email-now', async (ctx) => {
+    const principal = need(ctx, 'report.read');
+    const input = ctx.body(v.object({
+      period: v.string({ min: 6, max: 20 }),
+      kind: v.enumOf(['proforma', 'tax-invoice', 'month-end'] as const),
+    }));
+    const period = canonicalPeriod(input.period);
+    if (period === null) throw badRequest('Give the month as, for example, "Nov 2026".');
+    if (!deps.email.delivers) throw conflict(`No email provider is configured (${deps.email.name}), so no report can be sent.`);
+    const reportDeps = { pool, email: deps.email, log: deps.log };
+    if (input.kind === 'month-end') {
+      const { startsOn, endsOn } = periodBounds(period);
+      const rows = await periodReportRows(pool, principal.societyId, period, 'proforma');
+      const r = await sendRunReport(reportDeps, principal.societyId, {
+        title: `Month summary, ${period} (asked for by ${principal.email})`,
+        summary: await monthSummaryLines(pool, principal.societyId, { period, firstDay: startsOn, lastDay: endsOn }),
+        rows: rows.rows, leftOut: rows.leftOut, fileName: `month-${period.replace(/\s+/g, '-')}.csv`, actorLabel: principal.email,
+      });
+      return ok({ sentTo: r.sentTo, failed: r.failed });
+    }
+    const r = await sendPeriodReport(reportDeps, principal.societyId, period, input.kind, `report asked for by ${principal.email}`, principal.email);
+    return ok({ sentTo: r.sentTo, failed: r.failed });
+  });
+
+  const arrearsCheck = route('POST', '/api/reports/arrears-check', async (ctx) => {
+    const principal = need(ctx, 'report.read');
+    const input = ctx.body(v.object({ csv: v.string({ min: 1, max: CAM_UPLOAD_MAX_BYTES }), asAt: v.isoDate() }));
+    const result = await checkArrears(pool, { societyId: principal.societyId, csv: input.csv, asAt: input.asAt });
+    const differ = result.lines.filter(l => l.differencePaise !== null && l.differencePaise !== 0).length;
+    return ok({
+      asAt: input.asAt, ...result, differ,
+      note: `${result.lines.length} flats checked against the books as at ${input.asAt}: ${differ} differ` +
+        `${result.missing.length > 0 ? `; ${result.missing.length} flats owe in the books but are not on the sheet` : ''}.`,
+    });
+  });
 
   const billingRun = route('POST', '/api/billing/run', async (ctx) => {
     const principal = need(ctx, 'billing.run');
@@ -1304,7 +1420,11 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       });
       results.push({ documentId: row.id, outcome: mailed.outcome, note: mailed.note });
     }
-    return ok({ attempted: results.length, remaining: pending.rows.length - results.length, results });
+    const remainingMail = pending.rows.length - results.length;
+    if (remainingMail === 0 && results.length > 0) {
+      await sendPeriodReport({ pool, email: deps.email, log: deps.log }, principal.societyId, period, 'tax-invoice', 'e-mail run finished', principal.email);
+    }
+    return ok({ attempted: results.length, remaining: remainingMail, results });
   });
 
   // --- re-issuing a month's tax invoices under new numbers ---------------------
@@ -1398,7 +1518,19 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       }
     }
     const reissued = results.filter(r => r.ok).length;
-    return ok({ reissued, failed: results.length - reissued, remaining: ready.length - results.length, results });
+    const remainingReissue = ready.length - results.length;
+    if (results.length > 0) {
+      await sendRunReport({ pool, email: deps.email, log: deps.log }, principal.societyId, {
+        title: `Tax invoices re-issued for ${period}${remainingReissue > 0 ? ` (batch; ${remainingReissue} still to do)` : ''}`,
+        rows: results.map(r => ({
+          flatNo: r.flatNo, owner: null, documentNo: r.ok ? `${r.newNo ?? ''} (was ${r.oldNo})` : r.oldNo, amountPaise: 0, email: null,
+          status: r.ok ? 'reissued' : 'failed', reason: r.error ?? null,
+        })),
+        leftOut: plan.candidates.filter(c => c.blocked !== null).map(c => ({ flatNo: c.flatNo, why: String(c.blocked) })),
+        fileName: `reissue-${period.replace(/\s+/g, '-')}.csv`, actorLabel: principal.email,
+      });
+    }
+    return ok({ reissued, failed: results.length - reissued, remaining: remainingReissue, results });
   });
 
   const reissueMap = route('GET', '/api/billing/periods/:period/reissue/mapping', async (ctx) => {
@@ -1722,20 +1854,57 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
    * so sending the same confirmed upload twice cannot take the money twice.
    */
   const importPayments = route('POST', '/api/payments/import', async (ctx) => {
-    const principal = need(ctx, 'payment.record');
     const input = ctx.body(v.object({
       csv: v.string({ min: 1, max: BULK_PAYMENTS_MAX_BYTES }),
       confirm: v.boolean(),
       bankAccountId: v.uuid().optional(),
+      /** Each line becomes a receipt request for the treasurer to approve, instead of a receipt now. */
+      asRequests: v.boolean().optional(),
+      fileName: v.text({ max: 120 }).optional(),
     }));
+    const principal = need(ctx, input.asRequests === true ? 'payment.request' : 'payment.record');
+    if (input.asRequests === true) await requestsReady();
     const key = input.confirm ? idempotencyKey(ctx) : null;
 
     const outcome = await pool.transaction(async (tx) => {
-      const lines = await checkBulkPayments(tx, {
+      const checked = await checkBulkPayments(tx, {
         societyId: principal.societyId, csv: input.csv, today: today(),
       });
+      // A line already waiting for approval from an earlier upload is a duplicate too.
+      // One query at a time: a transaction's connection does not take them in parallel.
+      const lines: typeof checked = [];
+      for (const l of checked) {
+        if (input.asRequests !== true || l.flatId === null || l.amountPaise === null || l.receivedOn === null) { lines.push(l); continue; }
+        const open = await tx.query(
+          `SELECT 1 FROM receipt_requests WHERE society_id = $1 AND kind = 'add' AND decision IS NULL
+              AND flat_id = $2 AND amount_paise = $3 AND received_on = $4 AND COALESCE(instrument_ref, '') = $5`,
+          [principal.societyId, l.flatId, l.amountPaise, l.receivedOn, l.reference ?? ''],
+        );
+        lines.push(open.rows[0] === undefined ? l : { ...l, problems: [...l.problems, 'already waiting for approval from an earlier upload'] });
+      }
       const bad = lines.filter(l => l.problems.length > 0);
-      if (key === null || bad.length > 0) return { lines, receipts: null };
+      if (key === null || bad.length > 0) return { lines, receipts: null, requests: null };
+
+      if (input.asRequests === true) {
+        const label = `Bulk upload${input.fileName ? ` ${input.fileName}` : ''} on ${today()}`;
+        const requests = [];
+        for (const line of lines) {
+          const made = await tx.query<{ id: string }>(
+            `INSERT INTO receipt_requests
+               (society_id, kind, flat_id, amount_paise, received_on, method, instrument_ref, bank_account_id, reason, requested_by)
+             VALUES ($1,'add',$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+            [principal.societyId, line.flatId, line.amountPaise, line.receivedOn, line.method, line.reference,
+              input.bankAccountId ?? null, `${label}, line ${line.line}`, principal.userId],
+          );
+          requests.push({ line: line.line, flatNo: line.flatNo, id: made.rows[0].id, amountPaise: line.amountPaise });
+        }
+        await audit(tx, {
+          societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+          action: 'payment.request', subjectTable: 'receipt_requests', subjectId: requests[0]?.id ?? 'none',
+          detail: { kind: 'bulk-add', lines: requests.length, label }, requestId: ctx.requestId,
+        });
+        return { lines, receipts: null, requests };
+      }
 
       const receipts = [];
       for (const line of lines) {
@@ -1750,12 +1919,12 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         }, `${key}:line-${line.line}`, ctx.requestId);
         receipts.push({ line: line.line, flatNo: line.flatNo, receiptNo: receipt.receiptNo, amountPaise: line.amountPaise });
       }
-      return { lines, receipts };
+      return { lines, receipts, requests: null };
     });
 
     const totalPaise = outcome.lines.reduce((sum, l) => sum + (l.amountPaise ?? 0), 0);
     const problems = outcome.lines.filter(l => l.problems.length > 0).length;
-    if (input.confirm && outcome.receipts === null) {
+    if (input.confirm && outcome.receipts === null && outcome.requests === null) {
       throw conflict(
         `${problems} of ${outcome.lines.length} lines have problems, so nothing was recorded. ` +
         'Fix them in the file and check it again.',
@@ -1767,7 +1936,10 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
       totalPaise,
       lines: outcome.lines,
       recorded: outcome.receipts,
-      note: outcome.receipts === null
+      requested: outcome.requests,
+      note: outcome.requests !== null
+        ? `${outcome.requests.length} receipts are waiting for the treasurer's approval. Nothing is in the books until approved.`
+        : outcome.receipts === null
         ? (problems === 0
           ? `All ${outcome.lines.length} lines are ready. Nothing has been recorded yet.`
           : `${problems} line${problems === 1 ? ' has' : 's have'} a problem. Nothing has been recorded.`)
@@ -1795,9 +1967,15 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     const result = await pool.query<{
       id: string; receipt_no: string; flat_no: string; received_on: string; amount: string;
       method: string; instrument_ref: string | null; allocations: string;
+      reversed_on: string | null; reversal_reason: string | null;
     }>(
       `SELECT p.id, p.receipt_no, f.flat_no, p.received_on::text, p.amount::text, p.method,
               p.instrument_ref,
+              rev.entry_date::text AS reversed_on,
+              (SELECT a.detail->>'reason' FROM audit_log a
+                WHERE a.society_id = p.society_id AND a.action = 'payment.reverse'
+                  AND a.subject_id = p.id::text
+                ORDER BY a.at DESC LIMIT 1) AS reversal_reason,
               COALESCE((
                 SELECT json_agg(json_build_object(
                          'documentId', a.document_id,
@@ -1809,6 +1987,8 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
                  WHERE a.payment_id = p.id
               ), '[]'::json)::text AS allocations
          FROM payments p JOIN flats f ON f.id = p.flat_id
+         LEFT JOIN journal_entries je ON je.id = p.posted_entry_id
+         LEFT JOIN journal_entries rev ON rev.id = je.reversed_by
         WHERE p.society_id = $1${filter}
         ORDER BY p.received_on DESC, p.receipt_no DESC
         LIMIT $${params.length}`,
@@ -1824,7 +2004,10 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         amountPaise: Number(r.amount),
         method: r.method,
         instrumentRef: r.instrument_ref,
-        allocations: JSON.parse(r.allocations),
+        // A reversed receipt keeps its row and allocations for the history,
+        // but settles nothing: the ledger carries the mirror entry.
+        allocations: r.reversed_on === null ? JSON.parse(r.allocations) : [],
+        reversed: r.reversed_on === null ? null : { on: r.reversed_on, reason: r.reversal_reason },
       })),
     });
   });
@@ -1917,7 +2100,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
          LEFT JOIN users du ON du.id = r.decided_by
         WHERE r.society_id = $1
         ORDER BY (r.decision IS NULL) DESC, r.requested_at DESC
-        LIMIT 100`,
+        LIMIT 2000`,
       [principal.societyId],
     );
     return ok({
@@ -1987,6 +2170,61 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     return created({ id, note: 'Prepared. The treasurer has to approve it before anything is posted.' });
   });
 
+  /** Decides one receipt request inside the caller's transaction: posts it, or records the rejection. */
+  const decideOneRequest = async (
+    tx: Queryable, principal: Principal, id: string, decision: 'approved' | 'rejected', note0: string | undefined, requestId: string,
+  ): Promise<string> => {
+    const found = await tx.query<{
+      kind: string; flat_id: string | null; amount_paise: string | null; received_on: string | null;
+      method: string | null; instrument_ref: string | null; bank_account_id: string | null;
+      payment_id: string | null; effective_on: string | null; reason: string; requested_by: string; decision: string | null;
+    }>(
+      `SELECT kind, flat_id, amount_paise::text, received_on::text, method, instrument_ref, bank_account_id,
+              payment_id, effective_on::text, reason, requested_by, decision
+         FROM receipt_requests WHERE id = $1 AND society_id = $2 FOR UPDATE`,
+      [id, principal.societyId],
+    );
+    const req = found.rows[0];
+    if (req === undefined) throw notFound('That request');
+    if (req.decision !== null) throw conflict('That request has already been decided.');
+    if (req.requested_by === principal.userId) {
+      throw new ForbiddenError('You prepared this request, so someone else has to decide it.');
+    }
+    let resultPaymentId: string | null = null;
+    let reversalEntryId: string | null = null;
+    let note = decision === 'rejected' ? 'Rejected. Nothing was posted.' : '';
+    if (decision === 'approved') {
+      if (req.kind === 'add') {
+        const flat = await tx.query<{ flat_no: string }>('SELECT flat_no FROM flats WHERE id = $1', [req.flat_id]);
+        const done = await takePayment(tx, principal, {
+          flatId: req.flat_id as string, flatNo: flat.rows[0].flat_no,
+          amountPaise: Number(req.amount_paise), receivedOn: req.received_on as string, method: req.method as string,
+          ...(req.instrument_ref === null ? {} : { instrumentRef: req.instrument_ref }),
+          ...(req.bank_account_id === null ? {} : { bankAccountId: req.bank_account_id }),
+        }, `receipt-request:${id}`, requestId);
+        resultPaymentId = (done as { paymentId?: string }).paymentId ?? null;
+        note = `Approved and recorded as ${(done as { receiptNo?: string }).receiptNo ?? 'a receipt'}.`;
+      } else {
+        const reversed = await reverseReceipt(tx, principal, {
+          paymentId: req.payment_id as string, on: req.effective_on as string, reason: req.reason, requestId: requestId,
+        });
+        reversalEntryId = reversed.reversalEntryId;
+        note = `Approved. Receipt ${reversed.receiptNo} is reversed by a mirror entry; the history stays.`;
+      }
+    }
+    await tx.query(
+      `UPDATE receipt_requests SET decided_by = $2, decided_at = now(), decision = $3, decision_note = $4,
+              result_payment_id = $5, reversal_entry_id = $6 WHERE id = $1`,
+      [id, principal.userId, decision, note0 ?? null, resultPaymentId, reversalEntryId],
+    );
+    await audit(tx, {
+      societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+      action: 'payment.request.decide', subjectTable: 'receipt_requests', subjectId: id,
+      detail: { decision: decision, kind: req.kind }, requestId: requestId,
+    });
+    return note;
+  };
+
   const decideReceiptRequest = route('POST', '/api/receipt-requests/:id/decide', async (ctx) => {
     const principal = need(ctx, 'payment.reverse');
     await requestsReady();
@@ -1997,58 +2235,47 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     if (input.decision === 'rejected' && (input.note ?? '').trim().length < 3) {
       throw badRequest('Say why it is rejected.');
     }
-    const result = await pool.transaction(async (tx) => {
-      const found = await tx.query<{
-        kind: string; flat_id: string | null; amount_paise: string | null; received_on: string | null;
-        method: string | null; instrument_ref: string | null; bank_account_id: string | null;
-        payment_id: string | null; effective_on: string | null; reason: string; requested_by: string; decision: string | null;
-      }>(
-        `SELECT kind, flat_id, amount_paise::text, received_on::text, method, instrument_ref, bank_account_id,
-                payment_id, effective_on::text, reason, requested_by, decision
-           FROM receipt_requests WHERE id = $1 AND society_id = $2 FOR UPDATE`,
-        [ctx.params.id, principal.societyId],
-      );
-      const req = found.rows[0];
-      if (req === undefined) throw notFound('That request');
-      if (req.decision !== null) throw conflict('That request has already been decided.');
-      if (req.requested_by === principal.userId) {
-        throw new ForbiddenError('You prepared this request, so someone else has to decide it.');
-      }
-      let resultPaymentId: string | null = null;
-      let reversalEntryId: string | null = null;
-      let note = input.decision === 'rejected' ? 'Rejected. Nothing was posted.' : '';
-      if (input.decision === 'approved') {
-        if (req.kind === 'add') {
-          const flat = await tx.query<{ flat_no: string }>('SELECT flat_no FROM flats WHERE id = $1', [req.flat_id]);
-          const done = await takePayment(tx, principal, {
-            flatId: req.flat_id as string, flatNo: flat.rows[0].flat_no,
-            amountPaise: Number(req.amount_paise), receivedOn: req.received_on as string, method: req.method as string,
-            ...(req.instrument_ref === null ? {} : { instrumentRef: req.instrument_ref }),
-            ...(req.bank_account_id === null ? {} : { bankAccountId: req.bank_account_id }),
-          }, `receipt-request:${ctx.params.id}`, ctx.requestId);
-          resultPaymentId = (done as { paymentId?: string }).paymentId ?? null;
-          note = `Approved and recorded as ${(done as { receiptNo?: string }).receiptNo ?? 'a receipt'}.`;
-        } else {
-          const reversed = await reverseReceipt(tx, principal, {
-            paymentId: req.payment_id as string, on: req.effective_on as string, reason: req.reason, requestId: ctx.requestId,
-          });
-          reversalEntryId = reversed.reversalEntryId;
-          note = `Approved. Receipt ${reversed.receiptNo} is reversed by a mirror entry; the history stays.`;
-        }
-      }
-      await tx.query(
-        `UPDATE receipt_requests SET decided_by = $2, decided_at = now(), decision = $3, decision_note = $4,
-                result_payment_id = $5, reversal_entry_id = $6 WHERE id = $1`,
-        [ctx.params.id, principal.userId, input.decision, input.note ?? null, resultPaymentId, reversalEntryId],
-      );
-      await audit(tx, {
-        societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
-        action: 'payment.request.decide', subjectTable: 'receipt_requests', subjectId: ctx.params.id,
-        detail: { decision: input.decision, kind: req.kind }, requestId: ctx.requestId,
-      });
-      return note;
-    });
+    const result = await pool.transaction(tx => decideOneRequest(tx, principal, ctx.params.id, input.decision, input.note, ctx.requestId));
     return ok({ note: result });
+  });
+
+  /**
+   * Approves (or rejects) many receipt requests at once, such as a bank
+   * upload of a month's payments. Each in its own transaction, so one
+   * refusal does not undo the rest; stops well inside the time limit and
+   * says how many remain, for the screen to call again.
+   */
+  const decideManyReceiptRequests = route('POST', '/api/receipt-requests/decide-many', async (ctx) => {
+    const principal = need(ctx, 'payment.reverse');
+    await requestsReady();
+    const input = ctx.body(v.object({
+      ids: v.array(v.uuid(), { max: 2000 }),
+      decision: v.enumOf(['approved', 'rejected'] as const),
+      note: v.text({ max: 500 }).optional(),
+    }));
+    if (input.decision === 'rejected' && (input.note ?? '').trim().length < 3) {
+      throw badRequest('Say why they are rejected.');
+    }
+    const stopAt = Date.now() + BATCH_BUDGET_MS;
+    const done: Array<{ id: string; note: string }> = [];
+    const failed: Array<{ id: string; why: string }> = [];
+    let next = 0;
+    for (; next < input.ids.length && Date.now() < stopAt; next += 1) {
+      const id = input.ids[next];
+      try {
+        done.push({ id, note: await pool.transaction(tx => decideOneRequest(tx, principal, id, input.decision, input.note, ctx.requestId)) });
+      } catch (err) {
+        failed.push({ id, why: err instanceof Error ? err.message : 'failed' });
+      }
+    }
+    if (done.length + failed.length > 0) {
+      const rows = await receiptRequestRows(pool, principal.societyId, done.map(d => d.id), failed);
+      await sendRunReport({ pool, email: deps.email, log: deps.log }, principal.societyId, {
+        title: `Receipts ${input.decision === 'approved' ? 'approved' : 'rejected'} by ${principal.email}${next < input.ids.length ? ` (batch; ${input.ids.length - next} still to do)` : ''}`,
+        rows, fileName: `receipts-${isoDateInIndia()}.csv`, actorLabel: principal.email,
+      });
+    }
+    return ok({ done, failed, remaining: input.ids.length - next, remainingIds: input.ids.slice(next) });
   });
 
   const flatDues = route('GET', '/api/flats/:id/dues', async (ctx) => {
@@ -3446,7 +3673,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     reissuePlan, reissueSamplePdf, reissueRun, reissueMap,
     cancelDocument, cancelUnsentPeriod,
     recordPayment, importPayments, listPayments, reversePayment,
-    listReceiptRequests, requestReceipt, decideReceiptRequest, documentDispatches,
+    camUpload, arrearsCheck, emailReportNow, listReceiptRequests, requestReceipt, decideReceiptRequest, decideManyReceiptRequests, documentDispatches,
     listVendors, addVendor, addVendorBill, listVendorBills, approveVendorBill,
     bookVendorBillRoute, payVendorBill, remitTdsRoute,
     listBankAccounts, addBankAccount, importStatement, listBankTransactions, matchBankTransaction, reconcile,

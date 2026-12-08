@@ -65,6 +65,8 @@ export interface InvoicePayload {
    */
   readonly taxRoundedToRupee?: boolean;
   readonly net: number;
+  /** Paise the total was rounded by (billing.roundOff): negative when rounded down. Absent when not rounded. */
+  readonly roundOff?: number;
   readonly gross: number;
   readonly outstanding: number;
   readonly state: string;
@@ -138,6 +140,13 @@ export interface ReceiptPayload {
   readonly instrumentRef: string | null;
   readonly allocations: ReadonlyArray<{ taxInvoiceNo: string | null; amount: number }>;
   readonly heldAsAdvance: number;
+  /** Set when the receipt was reversed: it is printed with a stamp and settles nothing. */
+  readonly reversed?: { readonly on: string; readonly reason: string | null };
+}
+
+/** A round off as printed: "+0.92" or "-0.40". */
+function signedMoney(paise: number): string {
+  return `${paise < 0 ? '-' : '+'}${money(Math.abs(paise))}`;
 }
 
 const HEAD_LABEL: Record<string, string> = {
@@ -147,6 +156,7 @@ const HEAD_LABEL: Record<string, string> = {
   rental: 'Common space rental',
   reimbursement: 'Reimbursable expenses',
   other: 'Other receipts',
+  roundoff: 'Round off',
 };
 
 function header(page: PdfPage, society: InvoicePayload['society'], title: string): void {
@@ -408,6 +418,7 @@ function renderProformaInvoice(payload: InvoicePayload, pi: ProformaDetails): Bu
     sums.push(['GST: not applicable on this bill', 0, false]);
   }
   if (nonTaxable > 0) sums.push(['Add: Charges not subject to GST', nonTaxable, false]);
+  if (payload.roundOff !== undefined && payload.roundOff !== 0) sums.push(['Round off', payload.roundOff, false]);
   // This bill on its own, before what was owed already, when the two differ.
   if (pi.previousOutstanding !== 0) sums.push(['Current Bill Value', payload.gross, false]);
   sums.push([pi.previousOutstanding < 0 ? 'Less: Advance held' : 'Previous Outstanding', pi.previousOutstanding, false]);
@@ -417,7 +428,7 @@ function renderProformaInvoice(payload: InvoicePayload, pi: ProformaDetails): Bu
   for (const [label, value, bold] of sums) {
     if (bold) page.box(labelX, sy - 18, right - labelX, 18, 0.92);
     page.text(label, { x: labelX + 6, y: sy - 13, size: 9.5, face: bold ? 'bold' : 'regular' });
-    page.textRight(money(value), cols.amountRight, { y: sy - 13, size: 9.5, face: bold ? 'bold' : 'mono' });
+    page.textRight(label === 'Round off' ? signedMoney(value) : money(value), cols.amountRight, { y: sy - 13, size: 9.5, face: bold ? 'bold' : 'mono' });
     sy -= 18;
     page.line(labelX, sy, right, sy, 0.8);
   }
@@ -616,6 +627,7 @@ function renderTaxInvoiceInAssociationFormat(payload: InvoicePayload, ti: TaxInv
     sums.push(['Value of Supply', money(payload.net), false]);
     sums.push(['GST', 'Not applicable', false]);
   }
+  if (payload.roundOff !== undefined && payload.roundOff !== 0) sums.push(['Round off', signedMoney(payload.roundOff), false]);
   sums.push(['Total Invoice Amount', money(payload.gross), true]);
   let sy = sumTop;
   for (const [label, value, bold] of sums) {
@@ -783,6 +795,11 @@ function renderStandardInvoice(stored: InvoicePayload): Buffer {
     });
     page.down(15);
   }
+  if (payload.roundOff !== undefined && payload.roundOff !== 0) {
+    page.text('Round off', { x: taxableX - 90, size: 9.5 });
+    page.textRight(signedMoney(payload.roundOff), amountRight - 6, { size: 9.5, face: 'mono' });
+    page.down(15);
+  }
   page.down(2);
   page.line(taxableX - 92, page.cursor + 10, amountRight - 6, page.cursor + 10, 0.6);
   total('Total payable', payload.gross, true);
@@ -873,14 +890,24 @@ export function renderReceipt(payload: ReceiptPayload): Buffer {
   page.textRight(`INR ${money(payload.amount)}`, right - 8, { size: 13, face: 'bold' });
   page.down(38);
 
-  page.text('Applied to', { size: 8.5, grey: 0.45 });
+  if (payload.reversed !== undefined) {
+    page.text(`REVERSED on ${payload.reversed.on}`, { size: 14, face: 'bold' });
+    page.down(16);
+    page.text(
+      `This receipt was cancelled${payload.reversed.reason ? `: ${payload.reversed.reason}` : ''}. ` +
+      'It settles nothing; the books carry the reversing entry.',
+      { size: 9, grey: 0.3 },
+    );
+    page.down(20);
+  }
+  page.text(payload.reversed === undefined ? 'Applied to' : 'Was applied to (now undone)', { size: 8.5, grey: 0.45 });
   page.down(16);
   for (const allocation of payload.allocations) {
     page.text(allocation.taxInvoiceNo ?? 'Held on account', { x: left + 6, size: 10 });
     page.textRight(money(allocation.amount), right - 6, { size: 10, face: 'mono' });
     page.down(15);
   }
-  if (payload.heldAsAdvance > 0) {
+  if (payload.heldAsAdvance > 0 && payload.reversed === undefined) {
     page.down(4);
     page.text(
       `INR ${money(payload.heldAsAdvance)} is held as an advance on this flat’s account ` +
@@ -982,12 +1009,15 @@ export async function invoicePayload(
       WHERE document_id = $1 ORDER BY position`,
     [input.documentId],
   );
-  const lines = lineRows.rows.map(line => ({
+  const allLines = lineRows.rows.map(line => ({
     head: line.head,
     label: HEAD_LABEL[line.head] ?? line.head,
     amount: Number(line.amount),
     taxable: line.taxable === 't' || line.taxable === 'true',
   }));
+  // The round off is printed as its own row above the total, not as a service.
+  const lines = allLines.filter(l => l.head !== 'roundoff');
+  const roundOff = allLines.filter(l => l.head === 'roundoff').reduce((sum, l) => sum + l.amount, 0);
   const net = lines.reduce((sum, line) => sum + line.amount, 0);
 
   const isTaxInvoice = row.state === 'tax-invoice' && row.tax_invoice_no !== null;
@@ -1061,7 +1091,8 @@ export async function invoicePayload(
     net,
     // Before conversion the figure on the document is an estimate; after it,
     // the gross the ledger was posted with.
-    gross: isTaxInvoice ? Number(row.gross) : net + Number(row.estimated_tax),
+    gross: isTaxInvoice ? Number(row.gross) : net + Number(row.estimated_tax) + roundOff,
+    ...(roundOff === 0 ? {} : { roundOff }),
     outstanding: Number(row.outstanding),
     state: row.state,
     ...(pi === undefined ? {} : { pi }),
@@ -1297,6 +1328,28 @@ export type GeneratedKind = 'tax-invoice' | 'proforma' | 'receipt';
  * for the same document returns the stored payload's rendering, which is why
  * `reprint` exists and why it is the default.
  */
+/** When and why a receipt was reversed, or null while it stands. */
+export async function receiptReversal(
+  tx: Queryable, societyId: string, paymentId: string,
+): Promise<{ on: string; reason: string | null } | null> {
+  const r = await tx.query<{ on: string; reason: string | null }>(
+    `SELECT rev.entry_date::text AS on,
+            (SELECT a.detail->>'reason' FROM audit_log a
+              WHERE a.society_id = p.society_id AND a.action = 'payment.reverse' AND a.subject_id = p.id::text
+              ORDER BY a.at DESC LIMIT 1) AS reason
+       FROM payments p
+       JOIN journal_entries je ON je.id = p.posted_entry_id
+       JOIN journal_entries rev ON rev.id = je.reversed_by
+      WHERE p.id = $1 AND p.society_id = $2`,
+    [paymentId, societyId],
+  );
+  return r.rows[0] ?? null;
+}
+
+function withReversal(payload: ReceiptPayload, reversal: { on: string; reason: string | null } | null): ReceiptPayload {
+  return reversal === null ? payload : { ...payload, reversed: reversal };
+}
+
 export async function generateDocument(
   tx: Queryable,
   input: {
@@ -1339,7 +1392,7 @@ export async function generateDocument(
     if (row !== undefined) {
       const payload = JSON.parse(row.render_payload) as unknown;
       const pdf = input.kind === 'receipt'
-        ? renderReceipt(payload as ReceiptPayload)
+        ? renderReceipt(withReversal(payload as ReceiptPayload, await receiptReversal(tx, input.societyId, subjectId)))
         : renderInvoice(payload as InvoicePayload);
       return { pdf, payload, generatedId: row.id, reprinted: true };
     }
@@ -1357,8 +1410,9 @@ export async function generateDocument(
     ? ((payload as InvoicePayload).kind === 'tax-invoice' ? 'tax-invoice' : 'proforma')
     : input.kind;
 
+  const reversal = input.kind === 'receipt' ? await receiptReversal(tx, input.societyId, subjectId) : null;
   const pdf = input.kind === 'receipt'
-    ? renderReceipt(payload as ReceiptPayload)
+    ? renderReceipt(withReversal(payload as ReceiptPayload, reversal))
     : renderInvoice(payload as InvoicePayload);
 
   const inserted = await tx.query<{ id: string }>(

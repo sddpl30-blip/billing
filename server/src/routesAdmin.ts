@@ -1138,6 +1138,13 @@ export function createAdminRoutes(deps: AdminRouteDependencies): RouteDefinition
    */
   async function residentAccount(
     tx: Queryable, principal: Principal, userId: string,
+    /**
+     * An e-mail change may also be made to a manager's or auditor's account
+     * (a mistyped address, say), keeping its history on one account; never to
+     * a treasurer's or secretary's. A password never: nobody may sign in as an
+     * office-bearer.
+     */
+    opts: { allowOfficeBearer?: boolean } = {},
   ): Promise<{ email: string; ownerId: string | null }> {
     if (userId === principal.userId) {
       throw conflict('Change your own password from "Change my password", not here.');
@@ -1155,7 +1162,10 @@ export function createAdminRoutes(deps: AdminRouteDependencies): RouteDefinition
     const roles = await tx.query<{ role: string }>(
       'SELECT role FROM user_roles WHERE user_id = $1', [userId],
     );
-    if (roles.rows.some(r => r.role !== 'resident')) {
+    // The approvers' and the administrator's own accounts never: whoever
+    // controlled their address could sign in as them and approve.
+    const allowed = opts.allowOfficeBearer === true ? ['resident', 'manager', 'auditor'] : ['resident'];
+    if (roles.rows.some(r => !allowed.includes(r.role))) {
       throw conflict(
         'Only a resident account can be changed here. An office-bearer changes their own ' +
         'password, so nobody else can sign in as them.',
@@ -1169,7 +1179,7 @@ export function createAdminRoutes(deps: AdminRouteDependencies): RouteDefinition
     const input = ctx.body(v.object({ email: v.email() }));
 
     const result = await pool.transaction(async (tx) => {
-      const user = await residentAccount(tx, principal, ctx.params.id);
+      const user = await residentAccount(tx, principal, ctx.params.id, { allowOfficeBearer: true });
       if (user.email === input.email) throw badRequest('That is already the account\'s e-mail.');
 
       const taken = await tx.query(

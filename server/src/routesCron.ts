@@ -31,6 +31,7 @@
 
 import { advanceCycle, sendCycleReminder, type CycleResult } from './monthlyCycle';
 import { sendDueReminders } from './reminders';
+import { sendMonthEndSummary, sendPeriodReport } from './runReport';
 import { timingSafeEqual } from 'node:crypto';
 import { route, type RouteDefinition } from './http';
 import { ForbiddenError, hasPermission } from './rbac';
@@ -39,7 +40,7 @@ import type { PgPool } from './pg';
 import type { Config } from './config';
 import type { Logger } from './logger';
 import type { EmailProvider } from './providers/email';
-import { isoDateInIndia } from '../../src/accounting/clock';
+import { addMonths, endOfMonth, isoDateInIndia, periodLabel } from '../../src/accounting/clock';
 
 export interface CronDependencies {
   readonly pool: PgPool;
@@ -182,11 +183,36 @@ export function createCronRoutes(deps: CronDependencies): RouteDefinition[] {
           ...(result.drafted.created > 0 ? [`${result.drafted.created} bill(s) for ${result.period} were drafted this morning.`] : []),
           ...(result.notConverted.length > 0 ? [`${result.notConverted.length} bill(s) could not become tax invoices: ${result.notConverted[0].why}`] : []),
         ];
+        // The committee's report e-mail, once a step has finished its work.
+        if (!result.moreToDo) {
+          if (result.released > 0 || result.proformaEmails.sent + result.proformaEmails.failed > 0) {
+            await sendPeriodReport({ pool, email, log }, row.society_id, result.period, 'proforma', 'monthly cycle released and e-mailed', 'scheduler');
+          }
+          if (result.converted > 0 || result.taxInvoiceEmails.sent + result.taxInvoiceEmails.notSent > 0) {
+            await sendPeriodReport({ pool, email, log }, row.society_id, result.period, 'tax-invoice', 'monthly cycle', 'scheduler');
+          }
+        }
         const reminder = await sendCycleReminder({ pool, email }, row.society_id, { today, origin: config.allowedOrigin, extra });
         cycles.push({ societyId: row.society_id, result, reminder: reminder.sent });
       } catch (err) {
         ctx.log.error('monthly cycle failed', { societyId: row.society_id, error: err instanceof Error ? err.message : String(err) });
         cycles.push({ societyId: row.society_id, error: err instanceof Error ? err.message : 'failed' });
+      }
+    }
+
+    // The month-end summary for last month, on the first run of a new month
+    // (once per society and month; the audit trail remembers it was sent).
+    const monthEnd: Array<{ societyId: string; sent: boolean }> = [];
+    if (email.delivers) {
+      const firstDay = addMonths(`${isoDateInIndia().slice(0, 7)}-01`, -1);
+      const societies = await pool.query<{ id: string }>('SELECT id FROM societies');
+      for (const s of societies.rows) {
+        try {
+          const r = await sendMonthEndSummary({ pool, email, log }, s.id, { period: periodLabel(firstDay), firstDay, lastDay: endOfMonth(firstDay) });
+          monthEnd.push({ societyId: s.id, sent: r.sent });
+        } catch (err) {
+          ctx.log.error('month-end summary failed', { societyId: s.id, error: err instanceof Error ? err.message : String(err) });
+        }
       }
     }
 
@@ -238,6 +264,7 @@ export function createCronRoutes(deps: CronDependencies): RouteDefinition[] {
         emailsSent,
         reminders,
         cycles,
+        monthEnd,
         budgetMs,
       },
     };

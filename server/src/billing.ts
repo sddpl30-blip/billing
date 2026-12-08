@@ -15,8 +15,8 @@
 
 import type { Queryable } from './pg';
 import { badRequest } from './http';
-import { computeBillTax, computeMaintenance, type BillLine } from './posting';
-import { dueDays, gstTreatment, pendingBillingTerms, sinkingFundPercent } from './settings';
+import { computeBillTax, computeMaintenance, withRoundOff, type BillLine } from './posting';
+import { dueDays, gstTreatment, pendingBillingTerms, roundOffRule, sinkingFundPercent } from './settings';
 import { rateOnDate } from './settings';
 import { percentOf } from '../../src/accounting/money';
 import { allocateNumber } from './series';
@@ -136,6 +136,12 @@ export interface BillingRunInput {
   readonly requestedBy: string;
   /** Limits the run to these flats. Absent means every billable flat. */
   readonly flatIds?: readonly string[];
+  /**
+   * Per flat, from an uploaded sheet: the month's maintenance (before GST) as
+   * given, or the area to bill instead of the one on record. GST, sinking
+   * fund and round off are applied to it exactly as for any other bill.
+   */
+  readonly overrides?: ReadonlyMap<string, { readonly maintenancePaise?: number; readonly areaSqft?: number }>;
 }
 
 export interface BillingRunResult {
@@ -211,6 +217,7 @@ export async function runBilling(
   }
 
   const gst = await gstTreatment(tx, input.societyId);
+  const roundOff = await roundOffRule(tx, input.societyId);
   const sinkingPercent = await sinkingFundPercent(tx, input.societyId);
   const dueOn = addDays(input.issuedOn, await dueDays(tx, input.societyId));
 
@@ -302,7 +309,9 @@ export async function runBilling(
       });
       continue;
     }
-    if (flat.billing_area_sqft === null || flat.area_basis === null) {
+    const override = input.overrides?.get(flat.id);
+    if (override?.maintenancePaise === undefined && override?.areaSqft === undefined
+      && (flat.billing_area_sqft === null || flat.area_basis === null)) {
       skipped.push({
         flatNo: flat.flat_no,
         why: 'no billing area and basis on record, so an area-based charge cannot be computed',
@@ -312,11 +321,12 @@ export async function runBilling(
 
     let maintenance: number;
     try {
-      maintenance = computeMaintenance(
+      maintenance = override?.maintenancePaise ?? computeMaintenance(
         {
           flatNo: flat.flat_no,
-          billingAreaSqFt: Number(flat.billing_area_sqft),
-          areaBasis: flat.area_basis as AreaBasis,
+          billingAreaSqFt: override?.areaSqft ?? Number(flat.billing_area_sqft),
+          // An area from the sheet is taken on the rate's own basis.
+          areaBasis: (override?.areaSqft !== undefined ? rate.basis : flat.area_basis) as AreaBasis,
         },
         rate,
       );
@@ -340,6 +350,8 @@ export async function runBilling(
         lines.push({ head: 'sinking', amount: sinking, taxable: gst.sinkingFundTaxable });
       }
     }
+    // The total rounded as the committee approved (billing.roundOff), from its first month on.
+    lines.splice(0, lines.length, ...withRoundOff(lines, gst, roundOff, period));
 
     const net = lines.reduce((sum, l) => sum + l.amount, 0);
     // An estimate on the proforma, and nothing is posted from it. The figure
@@ -601,6 +613,8 @@ export async function recalculateProforma(
     const sinking = percentOf(maintenance, sinkingPercent);
     if (sinking > 0) lines.push({ head: 'sinking', amount: sinking, taxable: gst.sinkingFundTaxable });
   }
+  const rounded = withRoundOff(lines, gst, await roundOffRule(tx, input.societyId), bounds.period);
+  lines.splice(0, lines.length, ...rounded);
   const net = lines.reduce((sum, l) => sum + l.amount, 0);
   const estimatedTax = computeBillTax(lines, gst).total;
 

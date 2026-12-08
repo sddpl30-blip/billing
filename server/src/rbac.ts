@@ -134,6 +134,10 @@ const GRANTS: Record<Role, readonly Permission[]> = {
     'report.read',
     'ledger.read',
     'billing.release',
+    // The committee runs everything from its own logins: the secretary raises
+    // the month's bills (by run or by sheet) as the maker; only the treasurer
+    // approves them.
+    'billing.run',
     // The committee asked for the secretary to run the re-issue too (Oct 2026
     // address correction); every run is in the audit trail under their name.
     'billing.reissue',
