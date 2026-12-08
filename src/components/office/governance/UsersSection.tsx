@@ -127,11 +127,13 @@ export function UsersSection({ ctx }: { ctx: OfficeContext }) {
                 {u.active && (
                   <>
                     <Button onClick={() => setEditing(u)} aria-label={`Change roles for ${u.email}`}>Roles</Button>
+                    {u.roles.every(r => r === 'resident' || r === 'manager' || r === 'auditor') && (
+                      <Button onClick={() => setEmailing(u)} aria-label={`Change e-mail for ${u.email}`}>E-mail</Button>
+                    )}
                     {isResidentOnly(u) && (
                       <>
                         <Button onClick={() => { void welcome([u.id]); }} disabled={sending !== null}
                           aria-label={`Send a welcome e-mail to ${u.email}`}>Welcome</Button>
-                        <Button onClick={() => setEmailing(u)} aria-label={`Change e-mail for ${u.email}`}>E-mail</Button>
                         <Button onClick={() => setLinking(u)} aria-label={`Link another sign-in e-mail to ${u.email}`}>Link e-mail</Button>
                         <Button onClick={() => setResetting(u)} aria-label={`Set password for ${u.email}`}>
                           {u.hasPassword ? 'Reset password' : 'Set password'}
