@@ -136,6 +136,12 @@ export interface BillingRunInput {
   readonly requestedBy: string;
   /** Limits the run to these flats. Absent means every billable flat. */
   readonly flatIds?: readonly string[];
+  /**
+   * Per flat, from an uploaded sheet: the month's maintenance (before GST) as
+   * given, or the area to bill instead of the one on record. GST, sinking
+   * fund and round off are applied to it exactly as for any other bill.
+   */
+  readonly overrides?: ReadonlyMap<string, { readonly maintenancePaise?: number; readonly areaSqft?: number }>;
 }
 
 export interface BillingRunResult {
@@ -303,7 +309,9 @@ export async function runBilling(
       });
       continue;
     }
-    if (flat.billing_area_sqft === null || flat.area_basis === null) {
+    const override = input.overrides?.get(flat.id);
+    if (override?.maintenancePaise === undefined && override?.areaSqft === undefined
+      && (flat.billing_area_sqft === null || flat.area_basis === null)) {
       skipped.push({
         flatNo: flat.flat_no,
         why: 'no billing area and basis on record, so an area-based charge cannot be computed',
@@ -313,11 +321,12 @@ export async function runBilling(
 
     let maintenance: number;
     try {
-      maintenance = computeMaintenance(
+      maintenance = override?.maintenancePaise ?? computeMaintenance(
         {
           flatNo: flat.flat_no,
-          billingAreaSqFt: Number(flat.billing_area_sqft),
-          areaBasis: flat.area_basis as AreaBasis,
+          billingAreaSqFt: override?.areaSqft ?? Number(flat.billing_area_sqft),
+          // An area from the sheet is taken on the rate's own basis.
+          areaBasis: (override?.areaSqft !== undefined ? rate.basis : flat.area_basis) as AreaBasis,
         },
         rate,
       );

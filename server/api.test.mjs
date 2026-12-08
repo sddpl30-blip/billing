@@ -4743,7 +4743,7 @@ await check('unsent bills, flats, owners and pending rates can be corrected in p
   equal(moved.status, 200, `moved ${JSON.stringify(moved.body).slice(0, 300)}`);
   equal(moved.body.moved, 2, 'both moved');
   equal(psql(`SELECT period || ' ' || proforma_no FROM billing_documents WHERE id = '${docA.documentId}';`).out, `Oct 2026 ${docA.proformaNo}`, 'period moved, number kept');
-  equal((await oSecretary.post('/api/billing/periods/Oct%202026/change-month', { to: 'Nov 2026', reason: 'x' })).status, 403, 'the secretary may not');
+  equal((await oTreasurer.post('/api/billing/periods/Oct%202026/change-month', { to: 'Nov 2026', reason: 'x' })).status, 403, 'the approver may not (the maker corrects, the treasurer approves)');
 
   // An approved bill goes back to draft for approval again.
   const approved = await oTreasurer.post(`/api/billing/documents/${docB.documentId}/approve`, { on: '2026-10-05' });
@@ -5227,14 +5227,15 @@ await check('a receipt is added and then reversed, each needing a different pers
 
 await check('a bulk upload can go to the treasurer as requests, approved all at once, and is not taken twice', async () => {
   const f1 = oFlat('A-101'); const f2 = oFlat('B-101');
-  const csv = `flat_no,amount,received_on,method,reference\n${'A-101'},1234.50,03/10/2026,NEFT,BULK-T-1\n${'B-101'},2000,04/10/2026,UPI,BULK-T-2\n`;
+  const tag = `BT${Date.now() % 1_000_000}`;
+  const csv = `flat_no,amount,received_on,method,reference\nA-101,1234.50,03/10/2026,NEFT,${tag}-1\nB-101,2000,04/10/2026,UPI,${tag}-2\n`;
   const preview = await oSecretary.post('/api/payments/import', { csv, confirm: false, asRequests: true });
   equal(preview.status, 200, `checked ${JSON.stringify(preview.body).slice(0, 200)}`);
   equal(preview.body.problems, 0, 'clean');
   const sent = await oSecretary.post('/api/payments/import', { csv, confirm: true, asRequests: true, fileName: 'oct.csv' }, { 'Idempotency-Key': 'bulk-req-1' });
   equal(sent.status, 200, `sent ${JSON.stringify(sent.body).slice(0, 300)}`);
   equal(sent.body.requested.length, 2, 'two requests');
-  equal(oCount(`SELECT count(*) FROM payments WHERE instrument_ref IN ('BULK-T-1','BULK-T-2');`), 0, 'nothing in the books yet');
+  equal(oCount(`SELECT count(*) FROM payments WHERE instrument_ref IN ('${tag}-1','${tag}-2');`), 0, 'nothing in the books yet');
   const again = await oSecretary.post('/api/payments/import', { csv, confirm: false, asRequests: true });
   equal(again.body.problems, 2, 'the same file again is flagged, line by line');
   const ids = sent.body.requested.map(r => r.id);
@@ -5244,8 +5245,8 @@ await check('a bulk upload can go to the treasurer as requests, approved all at 
   equal(done.status, 200, `approved ${JSON.stringify(done.body).slice(0, 300)}`);
   equal(done.body.done.length, 2, 'both approved');
   equal(done.body.remaining, 0, 'none left');
-  equal(oCount(`SELECT count(*) FROM payments WHERE instrument_ref IN ('BULK-T-1','BULK-T-2');`), 2, 'now two receipts');
-  equal(oCount(`SELECT amount FROM payments WHERE instrument_ref = 'BULK-T-1';`), 123450, 'for the amount in the file');
+  equal(oCount(`SELECT count(*) FROM payments WHERE instrument_ref IN ('${tag}-1','${tag}-2');`), 2, 'now two receipts');
+  equal(oCount(`SELECT amount FROM payments WHERE instrument_ref = '${tag}-1';`), 123450, 'for the amount in the file');
   const twice = await oTreasurer.post('/api/receipt-requests/decide-many', { ids, decision: 'approved' });
   equal(twice.body.failed.length, 2, 'deciding again is refused per request');
   void f1; void f2;
@@ -6140,6 +6141,40 @@ await check('an approved round off rounds the bill total from its first month on
   truthy((await pdfFor(rounded.id)).includes('Round off'), 'the tax invoice prints it too');
 
   await secretary.put('/api/settings/billing.roundOff', { value: { method: 'none', from: period } });
+});
+
+suite('bills from a sheet');
+
+await check('bills from a sheet: checked first, several months at once, raised as drafts for the treasurer, never twice', async () => {
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  let year = 2036; let month = 0;
+  const used = (m, y) => psql(`SELECT count(*) FROM billing_documents WHERE society_id = '${fixture.societyId}' AND period IN ('${MON[m]} ${y}', '${MON[(m + 1) % 12]} ${m === 11 ? y + 1 : y}');`).out !== '0';
+  while (used(month, year)) { month += 1; if (month === 12) { month = 0; year += 1; } }
+  const p1 = `${MON[month]} ${year}`; const p2 = `${MON[(month + 1) % 12]} ${month === 11 ? year + 1 : year}`;
+  const flats = psql(`SELECT flat_no FROM flats WHERE society_id = '${fixture.societyId}' AND billing_area_sqft IS NOT NULL AND flat_no <> 'DEMO-1' ORDER BY flat_no LIMIT 2;`).out.split('\n');
+  const bad = `flat_no,month,amount,sqft\n${flats[0]},${p1},,\nNOPE-9,${p1},100,\n${flats[0]},Smarch 2036,100,\n`;
+  const checkedBad = await secretary.post('/api/billing/cam-upload', { csv: bad, confirm: false });
+  equal(checkedBad.status, 200, `checked ${JSON.stringify(checkedBad.body).slice(0, 200)}`);
+  equal(checkedBad.body.problems, 3, 'each bad line is named');
+  equal((await secretary.post('/api/billing/cam-upload', { csv: bad, confirm: true })).status, 409, 'and nothing is raised');
+
+  const csv = `flat_no,month,amount,sqft\n${flats[0]},${p1},10656,\n${flats[1]},${p1},,1500\n${flats[0]},${p2},10656,\n`;
+  const preview = await secretary.post('/api/billing/cam-upload', { csv, confirm: false, issuedOn: '2026-12-08' });
+  equal(preview.body.problems, 0, `clean ${JSON.stringify(preview.body.lines.map(l => l.problems))}`);
+  equal(preview.body.lines[0].maintenancePaise, 1_065_600, 'the amount as given');
+  truthy(preview.body.lines[0].usualTotalPaise !== null, 'with the usual bill beside it');
+  equal(psql(`SELECT count(*) FROM billing_documents WHERE society_id = '${fixture.societyId}' AND period IN ('${p1}','${p2}');`).out, '0', 'the check raises nothing');
+
+  const raised = await secretary.post('/api/billing/cam-upload', { csv, confirm: true, issuedOn: '2026-12-08' });
+  equal(raised.status, 200, `raised ${JSON.stringify(raised.body).slice(0, 300)}`);
+  equal(raised.body.runs.reduce((s, r) => s + r.issued, 0), 3, 'three drafts over two months');
+  const doc = psql(`SELECT d.id FROM billing_documents d JOIN flats f ON f.id = d.flat_id WHERE d.society_id = '${fixture.societyId}' AND d.period = '${p1}' AND f.flat_no = '${flats[0]}';`).out;
+  equal(psql(`SELECT amount FROM billing_document_lines WHERE document_id = '${doc}' AND head = 'maintenance';`).out, '1065600', 'billed at the sheet amount');
+  equal(psql(`SELECT state FROM billing_documents WHERE id = '${doc}';`).out, 'draft', 'a draft');
+  equal((await secretary.post(`/api/billing/documents/${doc}/approve`, { on: '2026-12-08' })).status, 403, 'the uploader cannot approve');
+  equal((await treasurer.post(`/api/billing/documents/${doc}/approve`, { on: '2026-12-08' })).status, 200, 'the treasurer approves');
+  const again = await secretary.post('/api/billing/cam-upload', { csv, confirm: false });
+  equal(again.body.problems, 3, 'the same sheet again: every line is already billed');
 });
 
 suite('consistency');

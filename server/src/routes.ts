@@ -54,6 +54,7 @@ import {
   tdsSummary, trialBalance,
 } from './reports';
 import { ROUND_OFF_METHODS } from '../../src/accounting/roundOff';
+import { CAM_UPLOAD_MAX_BYTES, checkCamUpload } from './camUpload';
 import { SETTING_KEYS, conversionMode, gstTreatment, invoicePrefix, quickMessages, readSettings, taxIdentityConfirmed, writeSetting } from './settings';
 import { BULK_PAYMENTS_MAX_BYTES, checkBulkPayments } from './bulkPayments';
 
@@ -791,6 +792,61 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
   });
 
   // --- billing -------------------------------------------------------------
+
+  /**
+   * Bills from a sheet (flat, month, amount or area). confirm:false checks
+   * every line and changes nothing; confirm:true, only when every line is
+   * clean, raises each month's bills as drafts in one transaction, the
+   * uploader being the maker and the treasurer the approver.
+   */
+  const camUpload = route('POST', '/api/billing/cam-upload', async (ctx) => {
+    const principal = need(ctx, 'billing.run');
+    const input = ctx.body(v.object({
+      csv: v.string({ min: 1, max: CAM_UPLOAD_MAX_BYTES }),
+      confirm: v.boolean(),
+      issuedOn: v.isoDate().optional(),
+    }));
+    const issuedOn = input.issuedOn ?? today();
+    const outcome = await pool.transaction(async (tx) => {
+      const lines = await checkCamUpload(tx, { societyId: principal.societyId, csv: input.csv });
+      const problems = lines.filter(l => l.problems.length > 0).length;
+      if (!input.confirm || problems > 0) return { lines, problems, runs: null };
+      const byPeriod = new Map<string, Map<string, { maintenancePaise?: number; areaSqft?: number }>>();
+      for (const l of lines) {
+        const period = l.period as string;
+        const overrides = byPeriod.get(period) ?? new Map();
+        overrides.set(l.flatId as string, l.source === 'sqft' ? { areaSqft: l.areaSqft as number } : { maintenancePaise: l.maintenancePaise as number });
+        byPeriod.set(period, overrides);
+      }
+      const runs = [];
+      for (const [period, overrides] of byPeriod) {
+        const run = await runBilling(tx, {
+          societyId: principal.societyId, period, issuedOn, requestedBy: principal.userId,
+          flatIds: [...overrides.keys()], overrides,
+        });
+        runs.push({ period, issued: run.issued.length, skipped: run.skipped, grossPaise: run.totals.gross });
+        await audit(tx, {
+          societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
+          action: 'billing.run', subjectTable: 'billing_documents', subjectId: period,
+          detail: { source: 'sheet', issued: run.issued.length, skipped: run.skipped.length, grossPaise: run.totals.gross },
+          requestId: ctx.requestId,
+        });
+      }
+      return { lines, problems, runs };
+    });
+    if (input.confirm && outcome.runs === null) {
+      throw conflict(`${outcome.problems} of ${outcome.lines.length} lines have problems, so no bill was raised. Fix them in the sheet and check it again.`);
+    }
+    const total = outcome.lines.reduce((s, l) => s + (l.totalPaise ?? 0), 0);
+    return ok({
+      checked: outcome.lines.length, problems: outcome.problems, totalPaise: total, lines: outcome.lines, runs: outcome.runs,
+      note: outcome.runs !== null
+        ? `${outcome.runs.reduce((s, r) => s + r.issued, 0)} draft bills raised (${outcome.runs.map(r => `${r.period}: ${r.issued}`).join(', ')}). The treasurer approves them in Billing; nothing is e-mailed or posted until then.`
+        : outcome.problems === 0
+          ? `All ${outcome.lines.length} lines are ready. Nothing has been raised yet.`
+          : `${outcome.problems} line${outcome.problems === 1 ? ' has' : 's have'} a problem. Nothing has been raised.`,
+    });
+  });
 
   const billingRun = route('POST', '/api/billing/run', async (ctx) => {
     const principal = need(ctx, 'billing.run');
@@ -3547,7 +3603,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     reissuePlan, reissueSamplePdf, reissueRun, reissueMap,
     cancelDocument, cancelUnsentPeriod,
     recordPayment, importPayments, listPayments, reversePayment,
-    listReceiptRequests, requestReceipt, decideReceiptRequest, decideManyReceiptRequests, documentDispatches,
+    camUpload, listReceiptRequests, requestReceipt, decideReceiptRequest, decideManyReceiptRequests, documentDispatches,
     listVendors, addVendor, addVendorBill, listVendorBills, approveVendorBill,
     bookVendorBillRoute, payVendorBill, remitTdsRoute,
     listBankAccounts, addBankAccount, importStatement, listBankTransactions, matchBankTransaction, reconcile,
