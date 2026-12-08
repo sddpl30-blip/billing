@@ -161,7 +161,7 @@ export async function reportPayment(
   if (input.amountPaise <= 0) throw badRequest('Enter the amount you paid.');
   const ticketNo = await allocateNumber(tx, { societyId: input.societyId, kind: 'ticket' }, async () => {
     const next = await tx.query<{ next: string }>(
-      `SELECT COALESCE(MAX(NULLIF(regexp_replace(ticket_no, '^.*-', ''), '')::int), 0) + 1 AS next
+      `SELECT COALESCE(MAX(substring(ticket_no from '-([0-9]+)$')::int), 0) + 1 AS next
          FROM tickets WHERE society_id = $1`,
       [input.societyId],
     );

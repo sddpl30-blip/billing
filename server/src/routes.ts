@@ -185,7 +185,7 @@ async function takePayment(
     { societyId: principal.societyId, kind: 'receipt', scope: month },
     async () => {
       const next = await tx.query<{ next: string }>(
-        `SELECT COALESCE(MAX(NULLIF(regexp_replace(receipt_no, '^.*/', ''), '')::int), 0) + 1 AS next
+        `SELECT COALESCE(MAX(substring(receipt_no from '/([0-9]+)$')::int), 0) + 1 AS next
            FROM payments WHERE society_id = $1 AND receipt_no LIKE $2`,
         [principal.societyId, `RC/${month}/%`],
       );
@@ -3255,7 +3255,7 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
         { societyId: principal.societyId, kind: 'ticket' },
         async () => {
           const next = await tx.query<{ next: string }>(
-            `SELECT COALESCE(MAX(NULLIF(regexp_replace(ticket_no, '^.*-', ''), '')::int), 0) + 1 AS next
+            `SELECT COALESCE(MAX(substring(ticket_no from '-([0-9]+)$')::int), 0) + 1 AS next
                FROM tickets WHERE society_id = $1`,
             [principal.societyId],
           );

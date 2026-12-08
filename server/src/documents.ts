@@ -1491,7 +1491,7 @@ export async function cancellationCreditNote(
     { societyId: input.societyId, kind: 'note', scope: 'credit' },
     async () => {
       const series = await tx.query<{ next: string }>(
-        `SELECT COALESCE(MAX(NULLIF(regexp_replace(note_no, '^.*/', ''), '')::int), 0) + 1 AS next
+        `SELECT COALESCE(MAX(substring(note_no from '/([0-9]+)$')::int), 0) + 1 AS next
            FROM invoice_adjustments WHERE society_id = $1 AND kind = 'credit'`,
         [input.societyId],
       );

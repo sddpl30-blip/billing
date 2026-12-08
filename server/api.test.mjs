@@ -6005,6 +6005,20 @@ await check('old invoices are cancelled with credit notes and issued again under
   psql(`DELETE FROM society_settings WHERE society_id = '${oFixture.societyId}' AND key = 'billing.invoicePrefix';`);
 });
 
+await check('a billing run after a re-issue still numbers the new bills (the -R numbers are skipped, not a 500)', async () => {
+  const reissued = oCount(`SELECT count(*) FROM billing_documents WHERE society_id = '${oFixture.societyId}' AND proforma_no ~ '-R[0-9]+$';`);
+  truthy(reissued > 0, 're-issued proforma numbers exist in this year');
+  const run = await oManager.post('/api/billing/run', { period: 'Mar 2027', issuedOn: '2027-03-05', flatIds: [oFlat('A-201').id] });
+  equal(run.status, 201, `run ${JSON.stringify(run.body).slice(0, 200)}`);
+  equal(run.body.issued.length, 1, 'one bill raised');
+  matches(run.body.issued[0].proformaNo, /\/PI\/2026-27\/\d+$/, 'a plain serial number in the same year');
+  const stem = run.body.issued[0].proformaNo.replace(/[0-9]+$/, '');
+  const highest = oCount(`SELECT COALESCE(max(substring(proforma_no from '/([0-9]+)$')::int), 0) FROM billing_documents
+    WHERE society_id = '${oFixture.societyId}' AND proforma_no LIKE '${stem}%' AND proforma_no <> '${run.body.issued[0].proformaNo}';`);
+  equal(Number(run.body.issued[0].proformaNo.split('/').pop()), highest + 1, 'the next number after the highest plain one');
+  equal((await oManager.post(`/api/billing/documents/${run.body.issued[0].documentId}/cancel`, { reason: 'test bill for the numbering check' })).status < 500, true, 'tidied up');
+});
+
 suite('a message at the top of the e-mail');
 
 await check('the office can put its own message above a tax invoice e-mail; without one the e-mail starts as usual', async () => {
