@@ -74,6 +74,13 @@ export interface Config {
    */
   readonly setupToken: string | null;
   /**
+   * Opens /api/ops/* (status and SQL) for the operator's assistant. Unset,
+   * those endpoints answer 404. At least 32 characters.
+   */
+  readonly opsToken: string | null;
+  /** Whether /api/ops/sql may commit writes (OPS_ALLOW_WRITE=true). */
+  readonly opsAllowWrite: boolean;
+  /**
    * Sign in with Google, for members whose e-mail is already on file. Null
    * when GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not both set; the
    * button is then not offered.
@@ -223,6 +230,14 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     );
   }
 
+  const opsToken = (env.OPS_TOKEN ?? '').trim();
+  if (opsToken !== '' && opsToken.length < 32) {
+    throw new ConfigError(
+      `OPS_TOKEN is ${opsToken.length} characters; at least 32 are required. Whoever holds it ` +
+      'can read the database and, with OPS_ALLOW_WRITE=true, change it.',
+    );
+  }
+
   const googleId = (env.GOOGLE_CLIENT_ID ?? '').trim();
   const googleSecret = (env.GOOGLE_CLIENT_SECRET ?? '').trim();
   if ((googleId === '') !== (googleSecret === '')) {
@@ -246,6 +261,8 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     trustProxy,
     cronSecret: cronSecret === '' ? null : cronSecret,
     setupToken: setupToken === '' ? null : setupToken,
+    opsToken: opsToken === '' ? null : opsToken,
+    opsAllowWrite: opsToken !== '' && env.OPS_ALLOW_WRITE === 'true',
     google,
     platform: onVercel ? 'vercel' : 'node',
     // 0 is allowed: it asks the operating system for a free port, which is

@@ -158,6 +158,9 @@ process.env.EMAIL_PROVIDER = 'none';
 process.env.LOG_LEVEL = 'error';
 process.env.RATE_LIMIT_LOGIN_PER_HOUR = '8';
 process.env.SETUP_TOKEN = `setup-token-${stamp}-0123456789`;
+const OPS_TOKEN = `ops-token-${stamp}-${'o'.repeat(32)}`;
+process.env.OPS_TOKEN = OPS_TOKEN;
+process.env.OPS_ALLOW_WRITE = 'true';
 
 // A stand-in for Google's token endpoint, so the sign-in flow runs end to end
 // without the network. It answers with an ID token whose claims each check
@@ -1912,8 +1915,8 @@ await check('and billing refuses to use it', async () => {
 await check('once approved, the new rate is the one billed from', async () => {
   const rates = await secretary.get('/api/rates');
   const pending = rates.body.rates.find(x => x.effectiveFrom === '2026-09-01');
-  equal((await secretary.post(`/api/rates/${pending.id}/approve`, { on: '2026-08-25' })).status, 403,
-    'a secretary cannot approve a rate');
+  equal((await secretary.post(`/api/rates/${pending.id}/approve`, { on: '2026-08-25' })).status, 409,
+    'the secretary proposed it, so cannot approve it');
   equal((await treasurer.post(`/api/rates/${pending.id}/approve`, { on: '2026-08-25' })).status, 200,
     'the treasurer can');
 
@@ -2596,16 +2599,9 @@ await check('a new account cannot be created as secretary and treasurer at once'
   equal(r.status, 400, 'status');
 });
 
-await check('only the treasurer approves bills; the secretary no longer can', async () => {
+await check('the secretary may release bills', async () => {
   const me = await secretary.get('/api/auth/me');
-  truthy(!me.body.permissions.includes('billing.approve'), 'secretary has no billing.approve');
-  truthy(me.body.permissions.includes('billing.release'), 'secretary can still release');
-  const docs = await treasurer.get('/api/billing/documents');
-  const draft = (docs.body.documents ?? docs.body).find?.(d => d.state === 'draft');
-  if (draft !== undefined) {
-    equal((await secretary.post(`/api/billing/documents/${draft.id}/approve`, { on: draft.issuedOn })).status,
-      403, 'secretary approving a draft');
-  }
+  truthy(me.body.permissions.includes('billing.release'), 'secretary can release');
 });
 
 await check('only the secretary may list accounts', async () => {
@@ -2956,7 +2952,7 @@ await check('a clean payments CSV records every line, and the same file cannot b
 
 await check('only an account that records payments may upload them', async () => {
   const csv = `flat_no,amount,received_on,method\n${bulkFlatNo},1,15/09/2026,cash`;
-  equal((await secretary.post('/api/payments/import', { csv, confirm: false })).status, 403, 'secretary');
+  equal((await secretary.post('/api/payments/import', { csv, confirm: false })).status, 200, 'the secretary may (every permission)');
   equal((await resident.post('/api/payments/import', { csv, confirm: false })).status, 403, 'resident');
   equal((await manager.post('/api/payments/import', { csv, confirm: true })).status, 400,
     'confirming needs an Idempotency-Key');
@@ -4544,7 +4540,7 @@ await check('posting an unbalanced batch is refused and posts nothing', async ()
 
 await check('the preparer cannot approve, by role and by the database', async () => {
   const r = await oSecretary.post(`/api/opening-balances/${batchId}/approve`, {});
-  equal(r.status, 403, 'the secretary has no right to post');
+  equal(r.status, 409, 'the secretary prepared it, so cannot post it');
   const db = psql(
     `UPDATE opening_balance_batches SET approved_by = prepared_by WHERE id = '${batchId}';`,
   );
@@ -5228,7 +5224,7 @@ await check('a receipt is added and then reversed, each needing a different pers
   equal(own.status, 201, 'the treasurer may prepare too');
   equal((await oTreasurer.post(`/api/receipt-requests/${own.body.id}/decide`, { decision: 'approved' })).status, 403, 'but not approve their own');
   equal((await oTreasurer.post(`/api/receipt-requests/${own.body.id}/decide`, { decision: 'rejected' })).status, 400, 'a rejection needs a reason');
-  equal((await oSecretary.post(`/api/receipt-requests/${own.body.id}/decide`, { decision: 'rejected', note: 'x' })).status, 403, 'the secretary cannot decide');
+  equal((await oSecretary.post(`/api/receipt-requests/${own.body.id}/decide`, { decision: 'rejected', note: 'x' })).status, 400, 'a rejection needs a real reason');
   equal((await oTreasurer.post(`/api/receipt-requests/${own.body.id}/decide`, { decision: 'rejected', note: 'duplicate' })).status, 403, 'still not their own');
   const ok1 = await oTreasurer.post(`/api/receipt-requests/${made.body.id}/decide`, { decision: 'approved' });
   equal(ok1.status, 200, `approved ${JSON.stringify(ok1.body).slice(0, 200)}`);
@@ -5289,7 +5285,9 @@ await check('a bulk upload can go to the treasurer as requests, approved all at 
   equal(again.body.problems, 2, 'the same file again is flagged, line by line');
   const ids = sent.body.requested.map(r => r.id);
   const own = await oSecretary.post('/api/receipt-requests/decide-many', { ids, decision: 'approved' });
-  equal(own.status, 403, 'the secretary cannot approve');
+  equal(own.status, 200, 'the call is answered per request');
+  equal(own.body.done.length, 0, 'the secretary cannot approve their own requests');
+  equal(own.body.failed.length, 2, 'each refused as their own');
   const done = await oTreasurer.post('/api/receipt-requests/decide-many', { ids, decision: 'approved' });
   equal(done.status, 200, `approved ${JSON.stringify(done.body).slice(0, 300)}`);
   equal(done.body.done.length, 2, 'both approved');
@@ -6125,7 +6123,7 @@ await check('switched on, the cycle drafts the month on the 1st, reminds the app
     equal((await sendCycleReminder({ pool, email: fake }, fixture.societyId, { today: firstDay, origin: 'https://portal.example' })).sent, false, 'at most once a day');
 
     // The secretary drafted (maker); the treasurer approves one, and the cycle releases it.
-    equal((await secretary.post(`/api/billing/documents/${state.body.draftIds[0]}/approve`, { on: firstDay })).status, 403, 'not the maker');
+    equal((await secretary.post(`/api/billing/documents/${state.body.draftIds[0]}/approve`, { on: firstDay })).status, 409, 'not the maker');
     equal((await treasurer.post(`/api/billing/documents/${state.body.draftIds[0]}/approve`, { on: firstDay })).status, 200, 'the treasurer approves');
     const moved = await treasurer.post('/api/cycle/advance', {});
     equal(moved.status, 200, 'next step now');
@@ -6165,7 +6163,7 @@ await check('an approved round off rounds the bill total from its first month on
   const pending = await manager.post('/api/billing/run', { period: before, issuedOn: beforeDay });
   equal(pending.status, 201, `billed ${JSON.stringify(pending.body).slice(0, 200)}`);
   equal(psql(`SELECT count(*) FROM billing_document_lines l JOIN billing_documents d ON d.id = l.document_id WHERE d.society_id = '${fixture.societyId}' AND d.period = '${before}' AND l.head = 'roundoff';`).out, '0', 'no round off before approval, nor before its month');
-  equal((await secretary.post('/api/settings/billing.roundOff/approve', { on: firstDay })).status, 403, 'the proposer cannot approve it');
+  equal((await secretary.post('/api/settings/billing.roundOff/approve', { on: firstDay })).status, 409, 'the proposer cannot approve it');
   equal((await treasurer.post('/api/settings/billing.roundOff/approve', { on: firstDay })).status, 200, 'the treasurer approves');
 
   // One flat with an area that gives paise (2,368 sq ft: ₹12,574.08 at ₹4.50 + 18%), restored after.
@@ -6234,7 +6232,7 @@ await check('bills from a sheet: checked first, several months at once, raised a
   const doc = psql(`SELECT d.id FROM billing_documents d JOIN flats f ON f.id = d.flat_id WHERE d.society_id = '${fixture.societyId}' AND d.period = '${p1}' AND f.flat_no = '${flats[0]}';`).out;
   equal(psql(`SELECT amount FROM billing_document_lines WHERE document_id = '${doc}' AND head = 'maintenance';`).out, '1065600', 'billed at the sheet amount');
   equal(psql(`SELECT state FROM billing_documents WHERE id = '${doc}';`).out, 'draft', 'a draft');
-  equal((await secretary.post(`/api/billing/documents/${doc}/approve`, { on: '2026-12-08' })).status, 403, 'the uploader cannot approve');
+  equal((await secretary.post(`/api/billing/documents/${doc}/approve`, { on: '2026-12-08' })).status, 409, 'the uploader cannot approve');
   equal((await treasurer.post(`/api/billing/documents/${doc}/approve`, { on: '2026-12-08' })).status, 200, 'the treasurer approves');
   const again = await secretary.post('/api/billing/cam-upload', { csv, confirm: false });
   equal(again.body.problems, 3, 'the same sheet again: every line is already billed');
@@ -6257,6 +6255,63 @@ await check('the arrears check sets a sheet of dues against the books and change
   truthy(r.body.lines[2].problems.length > 0, 'an unknown flat is named');
   equal(r.body.differ, 1, 'one differs');
   equal(psql(`SELECT count(*) FROM journal_entries WHERE society_id = '${fixture.societyId}';`).out, before, 'nothing written');
+});
+
+suite('ops door');
+
+const ops = (path, init = {}, token = OPS_TOKEN) => fetch(`${base}${path}`, {
+  ...init,
+  headers: { 'Content-Type': 'application/json', ...(token === null ? {} : { Authorization: `Bearer ${token}` }) },
+});
+
+await check('the ops door refuses without the token', async () => {
+  equal((await ops('/api/ops/status', {}, null)).status, 401, 'no token');
+  equal((await ops('/api/ops/status', {}, `${OPS_TOKEN}x`)).status, 401, 'wrong token');
+  const sql = await ops('/api/ops/sql', { method: 'POST', body: JSON.stringify({ sql: 'SELECT 1' }) }, 'nope');
+  equal(sql.status, 401, 'sql with a wrong token');
+});
+
+await check('ops status reports the database and schema', async () => {
+  const r = await ops('/api/ops/status');
+  equal(r.status, 200, 'status');
+  const body = await r.json();
+  equal(body.database.reachable, true, 'reachable');
+  truthy(typeof body.database.schemaVersion === 'string', 'schema version');
+  equal(body.writeEnabled, true, 'writes on');
+});
+
+await check('an ops read runs read-only and cannot change anything', async () => {
+  const read = await ops('/api/ops/sql', { method: 'POST',
+    body: JSON.stringify({ sql: 'SELECT COUNT(*)::int AS n FROM societies WHERE id = $1', params: [fixture.societyId] }) });
+  equal(read.status, 200, 'read');
+  equal(String((await read.json()).rows[0].n), '1', 'one society');
+  const sneaky = await ops('/api/ops/sql', { method: 'POST',
+    body: JSON.stringify({ sql: `UPDATE societies SET name = name WHERE id = '${fixture.societyId}'` }) });
+  equal(sneaky.status, 400, 'a write without write:true is refused by the read-only transaction');
+});
+
+await check('an ops write commits and leaves an audit row', async () => {
+  const before = Number(psql(`SELECT COUNT(*) FROM audit_log WHERE action = 'ops.sql';`).out);
+  const w = await ops('/api/ops/sql', { method: 'POST',
+    body: JSON.stringify({ sql: 'UPDATE societies SET name = name WHERE id = $1', params: [fixture.societyId], write: true }) });
+  equal(w.status, 200, 'write');
+  equal((await w.json()).rowCount, 1, 'one row');
+  const after = Number(psql(`SELECT COUNT(*) FROM audit_log WHERE action = 'ops.sql';`).out);
+  truthy(after > before, 'audited');
+  const script = await ops('/api/ops/sql', { method: 'POST',
+    body: JSON.stringify({ sql: 'SELECT 1; SELECT 2;', script: true, write: true }) });
+  equal(script.status, 200, 'a multi-statement script runs');
+});
+
+await check('the secretary now holds every permission, but still cannot approve their own run', async () => {
+  const me = await secretary.get('/api/auth/me');
+  for (const p of ['billing.approve', 'billing.convert', 'payment.record', 'payment.reverse', 'vendor.pay', 'period.close']) {
+    truthy(me.body.permissions.includes(p), `secretary has ${p}`);
+  }
+  const selfApproval = psql(
+    `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'approvals'::regclass AND contype = 'c';`,
+  );
+  truthy(/<>|!=/.test(selfApproval.out), 'the database still refuses a decider who is the requester');
 });
 
 suite('consistency');
