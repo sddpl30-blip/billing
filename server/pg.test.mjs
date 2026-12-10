@@ -8,7 +8,11 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { PgPool, PgConnection, connectionFromEnv, PgError } from '../.server-build/server/src/pg.js';
+import { PgPool, PgConnection, connectionFromEnv, PgError, endPointHash } from '../.server-build/server/src/pg.js';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 let passed = 0;
 const failures = [];
@@ -273,6 +277,27 @@ await check('more concurrent work than the pool size is queued, not dropped', as
 await check('the pool reports its own state', async () => {
   const s = pool.stats;
   truthy(typeof s.idle === 'number' && typeof s.borrowed === 'number', 'stats are numbers');
+});
+
+suite('Channel binding hash (RFC 5929)');
+
+// The hash for SCRAM-SHA-256-PLUS follows the certificate's signature
+// algorithm. Always using SHA-256 broke the login to a database whose
+// certificate is signed with ECDSA-SHA-384 ("channel binding check failed").
+await check('the binding hash follows the certificate signature algorithm', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-'));
+  const der = (keyArgs, digest) => {
+    const key = join(dir, `${digest}-${keyArgs[0]}.key`);
+    const crt = join(dir, `${digest}-${keyArgs[0]}.der`);
+    execFileSync('openssl', ['req', '-x509', '-newkey', ...keyArgs, '-nodes', `-${digest}`, '-days', '1',
+      '-subj', '/CN=test', '-keyout', key, '-outform', 'DER', '-out', crt], { stdio: 'ignore' });
+    return readFileSync(crt);
+  };
+  eq(endPointHash(der(['ec', '-pkeyopt', 'ec_paramgen_curve:P-384'], 'sha384')), 'sha384', 'ECDSA with SHA-384');
+  eq(endPointHash(der(['ec', '-pkeyopt', 'ec_paramgen_curve:P-256'], 'sha256')), 'sha256', 'ECDSA with SHA-256');
+  eq(endPointHash(der(['rsa:2048'], 'sha256')), 'sha256', 'RSA with SHA-256');
+  eq(endPointHash(der(['rsa:2048'], 'sha512')), 'sha512', 'RSA with SHA-512');
+  eq(endPointHash(Buffer.from([0x30, 0x03, 0x02, 0x01, 0x00])), null, 'not a certificate');
 });
 
 suite('Connection options');
