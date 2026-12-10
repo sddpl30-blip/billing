@@ -358,6 +358,9 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
           google: config.google !== null,
         },
         pool: pool.stats,
+        // A setting that is present but unused, said here so it is noticed
+        // without reading the deployment log.
+        ...(config.opsTokenProblem === null ? {} : { warnings: [config.opsTokenProblem] }),
       },
     };
   }, { authenticated: false });

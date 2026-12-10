@@ -6314,6 +6314,14 @@ await check('the secretary now holds every permission, but still cannot approve 
   truthy(/<>|!=/.test(selfApproval.out), 'the database still refuses a decider who is the requester');
 });
 
+await check('a short OPS_TOKEN closes only the ops door, never the app', async () => {
+  const { loadConfig } = await import(`${build}/config.js`);
+  const cfg = loadConfig({ ...process.env, OPS_TOKEN: 'only-twenty-chars-xx', OPS_ALLOW_WRITE: 'true' });
+  equal(cfg.opsToken, null, 'not used');
+  equal(cfg.opsAllowWrite, false, 'no writes');
+  truthy(/at least 32/.test(cfg.opsTokenProblem ?? ''), 'the problem is named');
+});
+
 suite('consistency');
 
 await check('the trial balance ties out over everything this suite did', async () => {
