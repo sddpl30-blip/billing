@@ -78,6 +78,8 @@ export interface Config {
    * those endpoints answer 404. At least 32 characters.
    */
   readonly opsToken: string | null;
+  /** Why OPS_TOKEN was set but not used (too short), or null. */
+  readonly opsTokenProblem: string | null;
   /** Whether /api/ops/sql may commit writes (OPS_ALLOW_WRITE=true). */
   readonly opsAllowWrite: boolean;
   /**
@@ -230,13 +232,15 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     );
   }
 
-  const opsToken = (env.OPS_TOKEN ?? '').trim();
-  if (opsToken !== '' && opsToken.length < 32) {
-    throw new ConfigError(
-      `OPS_TOKEN is ${opsToken.length} characters; at least 32 are required. Whoever holds it ` +
-      'can read the database and, with OPS_ALLOW_WRITE=true, change it.',
-    );
-  }
+  // A short OPS_TOKEN closes the ops door and nothing else. It used to stop
+  // the whole app from starting (10 Dec 2026: a 20-character token took the
+  // site down), which is far too much for an optional operator feature.
+  const rawOpsToken = (env.OPS_TOKEN ?? '').trim();
+  const opsTokenProblem = rawOpsToken !== '' && rawOpsToken.length < 32
+    ? `OPS_TOKEN is ${rawOpsToken.length} characters; at least 32 are required, so /api/ops is closed. ` +
+      'The rest of the app is unaffected.'
+    : null;
+  const opsToken = opsTokenProblem === null ? rawOpsToken : '';
 
   const googleId = (env.GOOGLE_CLIENT_ID ?? '').trim();
   const googleSecret = (env.GOOGLE_CLIENT_SECRET ?? '').trim();
@@ -262,6 +266,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     cronSecret: cronSecret === '' ? null : cronSecret,
     setupToken: setupToken === '' ? null : setupToken,
     opsToken: opsToken === '' ? null : opsToken,
+    opsTokenProblem,
     opsAllowWrite: opsToken !== '' && env.OPS_ALLOW_WRITE === 'true',
     google,
     platform: onVercel ? 'vercel' : 'node',

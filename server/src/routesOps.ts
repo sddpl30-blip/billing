@@ -58,6 +58,9 @@ export function createOpsRoutes(deps: OpsDependencies): RouteDefinition[] {
 
   /** Null when the caller may proceed, otherwise the reply. 404 when closed. */
   const refuse = (header: string | string[] | undefined) => {
+    if (config.opsToken === null && config.opsTokenProblem !== null) {
+      return { status: 503, body: { error: 'ops_misconfigured', message: config.opsTokenProblem } };
+    }
     if (config.opsToken === null) {
       return { status: 404, body: { error: 'not_found', message: 'Not found.' } };
     }
