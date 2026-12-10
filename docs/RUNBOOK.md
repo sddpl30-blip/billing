@@ -51,3 +51,27 @@ The Secretary and Treasurer run everything below from the portal. The last secti
 | E-mail service keys (Brevo) | Secret | This month shows "No e-mail service is set up" if missing |
 | ICICI payment gateway keys and activation | Bank-side activation; secret keys | Resident pay page shows the bank's own error code |
 | Code changes (new features, permissions) | Code | — |
+
+## Claude's operator access (ops connector)
+
+Two endpoints let Claude look after the deployment without a browser login.
+Both answer 404 until `OPS_TOKEN` is set.
+
+1. In Vercel → Project → Settings → Environment Variables (Production), add
+   `OPS_TOKEN` = output of `openssl rand -hex 32`. Add `OPS_ALLOW_WRITE=true`
+   only if Claude may change data; leave it out for read-only.
+2. Redeploy.
+3. In the Claude session, save the same token as a network secret for the
+   site's host (Authorization: Bearer). Never paste it in chat.
+4. Optional, for deploys/rollbacks/runtime logs: a Vercel token scoped to this
+   project, saved the same way for `api.vercel.com`.
+
+- `GET /api/ops/status` — build commit, database reachability and TLS, schema
+  version, job and notification queues.
+- `POST /api/ops/sql` — `{ "sql": "...", "params": [] }` runs read-only;
+  `"write": true` commits (needs `OPS_ALLOW_WRITE=true`); `"script": true` with
+  write runs a multi-statement file such as `docs/neon/020-apply.sql`.
+  Every write is in the audit trail as `ops.sql` with the statement.
+
+To take the access away: delete `OPS_TOKEN` (or just `OPS_ALLOW_WRITE`) and
+redeploy.

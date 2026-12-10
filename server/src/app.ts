@@ -18,6 +18,7 @@ import { createRoutes } from './routes';
 import { createAdminRoutes } from './routesAdmin';
 import { createCronRoutes } from './routesCron';
 import { createSetupRoutes } from './routesSetup';
+import { createOpsRoutes } from './routesOps';
 import { createNoticeRoutes } from './routesNotices';
 import { createEditRoutes } from './routesEdit';
 import { createScheduleRoutes } from './routesSchedule';
@@ -101,6 +102,8 @@ export function buildApp(
     // deployment run the same routes.
     ...createCronRoutes({ pool, config, log, email }),
     ...createSetupRoutes({ pool, config, log, env }),
+    // The operator's door (status and SQL), closed unless OPS_TOKEN is set.
+    ...createOpsRoutes({ pool, config, log }),
     ...createNoticeRoutes({ pool, email }),
     ...createEditRoutes({ pool }),
     ...createScheduleRoutes({ pool }),

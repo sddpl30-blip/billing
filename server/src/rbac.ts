@@ -66,16 +66,35 @@ export type Permission =
   | 'notice.send';
 
 /**
+ * Every permission, as a list. Built from a record keyed by the type, so a
+ * permission added to the type and forgotten here fails to compile.
+ */
+const PERMISSION_KEYS: Record<Permission, true> = {
+  'invoice.read.own': true, 'invoice.read.any': true, 'payment.read.own': true,
+  'payment.read.any': true, 'report.read': true, 'ledger.read': true, 'audit.read': true,
+  'billing.run': true, 'billing.approve': true, 'billing.release': true,
+  'billing.convert': true, 'billing.cancel': true, 'billing.reissue': true,
+  'rate.approve': true, 'payment.record': true, 'payment.reverse': true,
+  'payment.request': true, 'vendor.manage': true, 'vendor.bill.approve': true,
+  'vendor.bill.book': true, 'vendor.pay': true, 'tds.remit': true, 'bank.import': true,
+  'bank.match': true, 'bank.reconcile': true, 'period.close': true, 'period.reopen': true,
+  'ticket.create': true, 'ticket.read.own': true, 'ticket.read.any': true,
+  'ticket.assign': true, 'ticket.resolve': true, 'ticket.confirm.own': true,
+  'member.manage': true, 'user.manage': true, 'settings.manage': true, 'notice.send': true,
+};
+export const ALL_PERMISSIONS: readonly Permission[] = Object.keys(PERMISSION_KEYS) as Permission[];
+
+/**
  * What each role may do.
  *
  * Written out per role rather than by inheritance, because "treasurer is a
  * manager plus extras" is the kind of shortcut that quietly grants a treasurer
  * something nobody decided they should have.
  *
- * Two deliberate absences:
- *   · nobody has both `billing.run` and `billing.approve` — that separation is
- *     the maker-checker rule, and granting both to one role would void it
- *   · `auditor` has no write permission at all
+ * The secretary holds every permission (the committee's decision). The
+ * maker-checker rule is kept per record instead: the database refuses an
+ * approval by the person who made the request. `auditor` has no write
+ * permission at all.
  */
 const GRANTS: Record<Role, readonly Permission[]> = {
   resident: [
@@ -125,31 +144,11 @@ const GRANTS: Record<Role, readonly Permission[]> = {
     'ticket.read.any',
   ],
 
-  // No billing.approve: the committee decided bills are approved by the
-  // treasurer alone. The secretary may still release what the treasurer
-  // has approved.
-  secretary: [
-    'invoice.read.any',
-    'payment.read.any',
-    'report.read',
-    'ledger.read',
-    'billing.release',
-    // The committee runs everything from its own logins: the secretary raises
-    // the month's bills (by run or by sheet) as the maker; only the treasurer
-    // approves them.
-    'billing.run',
-    // The committee asked for the secretary to run the re-issue too (Oct 2026
-    // address correction); every run is in the audit trail under their name.
-    'billing.reissue',
-    'payment.request',
-    'period.reopen',
-    'ticket.read.any',
-    'ticket.assign',
-    'member.manage',
-    'user.manage',
-    'settings.manage',
-    'notice.send',
-  ],
+  // Every permission there is. The committee asked (10 Dec 2026) for the
+  // secretary to be able to do everything in the office. Maker-checker still
+  // holds per record: the database refuses a decision by the person who made
+  // the request, so the secretary cannot approve a run they raised themselves.
+  secretary: ALL_PERMISSIONS,
 
   auditor: [
     'invoice.read.any',
