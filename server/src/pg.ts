@@ -506,7 +506,12 @@ export class PgConnection {
 
     const certificate = this.tls?.getPeerCertificate?.();
     const der = certificate?.raw;
-    const canBind = this.tls !== null && der !== undefined && offersPlus;
+    // RFC 5929: the hash follows the certificate's own signature algorithm
+    // (SHA-384 for a certificate signed with SHA-384, and so on), as the
+    // server computes it. Always using SHA-256 broke the login the day the
+    // database's certificate moved to an ECDSA-with-SHA-384 signature.
+    const bindingHash = der === undefined ? null : endPointHash(der);
+    const canBind = this.tls !== null && der !== undefined && bindingHash !== null && offersPlus;
 
     if (binding === 'require' && !canBind) {
       throw new PgError(
@@ -514,7 +519,8 @@ export class PgConnection {
         (this.tls === null
           ? 'the connection is not encrypted'
           : offersPlus
-            ? 'the server certificate could not be read'
+            ? (der === undefined ? 'the server certificate could not be read'
+              : 'the server certificate is signed with an algorithm channel binding does not cover')
             : 'the server does not offer SCRAM-SHA-256-PLUS'),
       );
     }
@@ -577,7 +583,7 @@ export class PgConnection {
     const channelBindingData = usePlus
       ? Buffer.concat([
           Buffer.from(gs2, 'utf8'),
-          createHash('sha256').update(der as Buffer).digest(),
+          createHash(bindingHash as string).update(der as Buffer).digest(),
         ])
       : Buffer.from(gs2, 'utf8');
 
@@ -1197,4 +1203,69 @@ export function describeConnection(options: ConnectionOptions): Record<string, u
     channelBinding: options.channelBinding ?? 'prefer',
     pooledHostname: looksPooled(options.host),
   };
+}
+
+/**
+ * The hash for tls-server-end-point channel binding (RFC 5929, section 4.1),
+ * from the certificate's signatureAlgorithm: MD5 and SHA-1 are raised to
+ * SHA-256, SHA-224/256/384/512 are used as they are. Null for an algorithm
+ * with no single hash (RSASSA-PSS, Ed25519) or one not recognised: no
+ * binding is attempted then, as PostgreSQL itself cannot bind either.
+ */
+export function endPointHash(der: Buffer): 'sha256' | 'sha384' | 'sha512' | 'sha224' | null {
+  const oid = certificateSignatureOid(der);
+  if (oid === null) return null;
+  const byOid: Record<string, 'sha256' | 'sha384' | 'sha512' | 'sha224'> = {
+    '1.2.840.113549.1.1.4': 'sha256', // md5WithRSAEncryption
+    '1.2.840.113549.1.1.5': 'sha256', // sha1WithRSAEncryption
+    '1.2.840.113549.1.1.14': 'sha224',
+    '1.2.840.113549.1.1.11': 'sha256',
+    '1.2.840.113549.1.1.12': 'sha384',
+    '1.2.840.113549.1.1.13': 'sha512',
+    '1.2.840.10045.4.1': 'sha256', // ecdsa-with-SHA1
+    '1.2.840.10045.4.3.1': 'sha224',
+    '1.2.840.10045.4.3.2': 'sha256',
+    '1.2.840.10045.4.3.3': 'sha384',
+    '1.2.840.10045.4.3.4': 'sha512',
+    '1.2.840.10040.4.3': 'sha256', // dsa-with-sha1
+    '2.16.840.1.101.3.4.3.1': 'sha224', // dsa-with-sha224
+    '2.16.840.1.101.3.4.3.2': 'sha256', // dsa-with-sha256
+  };
+  return byOid[oid] ?? null;
+}
+
+/** The signatureAlgorithm OID of a DER X.509 certificate, or null if it cannot be read. */
+function certificateSignatureOid(der: Buffer): string | null {
+  // A DER element: tag, length, content. Returns where its content starts and ends.
+  const element = (at: number): { tag: number; start: number; end: number } | null => {
+    if (at + 2 > der.length) return null;
+    const tag = der[at];
+    let length = der[at + 1];
+    let start = at + 2;
+    if (length & 0x80) {
+      const bytes = length & 0x7f;
+      if (bytes === 0 || bytes > 4 || start + bytes > der.length) return null;
+      length = 0;
+      for (let i = 0; i < bytes; i += 1) length = length * 256 + der[start + i];
+      start += bytes;
+    }
+    const end = start + length;
+    return end > der.length ? null : { tag, start, end };
+  };
+  const certificate = element(0);
+  if (certificate === null || certificate.tag !== 0x30) return null;
+  const tbs = element(certificate.start);
+  if (tbs === null || tbs.tag !== 0x30) return null;
+  const algorithm = element(tbs.end);
+  if (algorithm === null || algorithm.tag !== 0x30) return null;
+  const oid = element(algorithm.start);
+  if (oid === null || oid.tag !== 0x06 || oid.end <= oid.start) return null;
+  const bytes = der.subarray(oid.start, oid.end);
+  const parts = [Math.floor(bytes[0] / 40), bytes[0] % 40];
+  let value = 0;
+  for (let i = 1; i < bytes.length; i += 1) {
+    value = value * 128 + (bytes[i] & 0x7f);
+    if ((bytes[i] & 0x80) === 0) { parts.push(value); value = 0; }
+  }
+  return parts.join('.');
 }
