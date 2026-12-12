@@ -14,6 +14,10 @@
  *        but only when OPS_ALLOW_WRITE=true on the deployment: the owner keeps
  *        a switch that needs no code change. `script: true` (write only) runs a
  *        multi-statement script such as a docs/neon/*-apply.sql file.
+ *   POST /api/ops/settle-named-invoices — `{ societyId, apply? }`. Receipts
+ *        whose request names an invoice, set against that invoice (see
+ *        settleNamed.ts). Without `apply` it is a dry run that writes nothing;
+ *        with it, OPS_ALLOW_WRITE must be on. Call again while `remaining`.
  *
  * Every write is recorded in audit_log as `ops.sql` with the statement, so a
  * change made through this door is as visible as one made on a screen. Reads
@@ -26,6 +30,7 @@ import type { PgPool, PgConnection, Queryable, QueryResult } from './pg';
 import type { Config } from './config';
 import type { Logger } from './logger';
 import { EXPECTED_SCHEMA_VERSION } from './schemaVersion';
+import { settleNamedInvoices } from './settleNamed';
 
 export interface OpsDependencies {
   readonly pool: PgPool;
@@ -178,9 +183,32 @@ export function createOpsRoutes(deps: OpsDependencies): RouteDefinition[] {
     }
   });
 
+  const settle = route('POST', '/api/ops/settle-named-invoices', async (ctx) => {
+    const refusal = refuse(ctx.headers.authorization);
+    if (refusal !== null) return refusal;
+    const body = ctx.rawBody as Record<string, unknown> | null;
+    const societyId = typeof body?.societyId === 'string' ? body.societyId : '';
+    const apply = body?.apply === true;
+    if (!/^[0-9a-f-]{36}$/i.test(societyId)) {
+      return { status: 400, body: { error: 'bad_request', message: 'societyId must be a society id.' } };
+    }
+    if (apply && !config.opsAllowWrite) {
+      return {
+        status: 403,
+        body: { error: 'write_disabled', message: 'Writes are off. Set OPS_ALLOW_WRITE=true on the deployment.' },
+      };
+    }
+    log.info('ops settle-named-invoices', { societyId, apply, requestId: ctx.requestId });
+    const run = await settleNamedInvoices(pool, {
+      societyId, apply, label: 'ops (Claude)', requestId: ctx.requestId, budgetMs: 25_000,
+    });
+    return { status: 200, body: { apply, ...run } };
+  });
+
   return [
     { ...status, authenticated: false, csrfExempt: true },
     { ...sql, authenticated: false, csrfExempt: true },
+    { ...settle, authenticated: false, csrfExempt: true },
   ];
 }
 

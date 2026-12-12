@@ -788,9 +788,18 @@ export async function recordReceipt(
     }
   }
 
-  let open = await openForAllocation(tx, {
-    societyId: input.societyId, flatId: input.flatId, on: input.receivedOn,
-  });
+  // A named invoice is settled for what it owes now, whatever its date. The
+  // oldest-first rule only looks at invoices issued by the receipt date, so a
+  // payment received before a bill was re-issued (the old invoice cancelled
+  // by a credit note, a new one raised) could never reach the bill the member
+  // paid: it went to older arrears or sat as an advance, and the member's
+  // portal showed the bill unpaid. What it owes now is the cap, so nothing is
+  // paid twice.
+  let open = input.againstDocumentId === undefined
+    ? await openForAllocation(tx, {
+        societyId: input.societyId, flatId: input.flatId, on: input.receivedOn,
+      })
+    : await outstandingDocuments(tx, { societyId: input.societyId, flatId: input.flatId });
   if (input.againstDocumentId !== undefined) {
     open = open.filter(d => d.documentId === input.againstDocumentId);
     if (open.length === 0) {

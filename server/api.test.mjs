@@ -5476,6 +5476,54 @@ await check('with conversion mode "approval" a payment queues the tax invoice; t
   equal((await oTreasurer.get('/api/tax-invoice-requests')).body.mode, 'immediate', 'and switched back');
 });
 
+await check('a receipt request that names an invoice settles that invoice, even one raised after the payment date', async () => {
+  // As at MVRA: the committee's list said which bill each payment was for,
+  // the money was received on 13 Nov, and the bill it paid became a tax
+  // invoice later. Oldest-first never reached that bill, so the member's
+  // portal showed it unpaid and the money sat elsewhere.
+  const flat = oFlat('A-202');
+  const run = await oManager.post('/api/billing/run', { period: 'Jul 2026', issuedOn: '2026-10-05', flatIds: [flat.id] });
+  equal(run.status, 201, `run ${JSON.stringify(run.body).slice(0, 200)}`);
+  const doc = run.body.issued[0];
+  equal((await oTreasurer.post(`/api/billing/documents/${doc.documentId}/approve`, { on: '2026-10-05' })).status, 200, 'approved');
+  const conv = await oTreasurer.post(`/api/billing/documents/${doc.documentId}/convert`, { on: '2026-12-07', because: 'manual' });
+  equal(conv.status, 200, `converted ${JSON.stringify(conv.body).slice(0, 200)}`);
+  const invoiceNo = conv.body.taxInvoiceNo;
+  const part = 300_000;
+  truthy(part < conv.body.gross, 'a part payment');
+  const made = await oManager.post('/api/receipt-requests', {
+    kind: 'add', flatId: flat.id, amountPaise: part, receivedOn: '2026-11-13', method: 'neft',
+    instrumentRef: `NAMED-${oStamp}`, reason: `Oct 2026 CAM received as per committee collection list (${invoiceNo})`,
+  });
+  equal(made.status, 201, 'prepared');
+  const decided = await oTreasurer.post(`/api/receipt-requests/${made.body.id}/decide`, { decision: 'approved' });
+  equal(decided.status, 200, `approved ${JSON.stringify(decided.body).slice(0, 200)}`);
+  const pay = (await oTreasurer.get('/api/payments')).body.payments.find(p => p.instrumentRef === `NAMED-${oStamp}`);
+  equal(oCount(`SELECT COALESCE(sum(amount), 0) FROM receipt_allocations WHERE payment_id = '${pay.id}' AND document_id = '${doc.documentId}';`), part, 'all of it went to the invoice named');
+  equal(oCount(`SELECT count(*) FROM receipt_allocations WHERE payment_id = '${pay.id}' AND document_id IS NULL;`), 0, 'none of it sits as an advance');
+  const dues = (await oManager.get(`/api/flats/${flat.id}/dues`)).body;
+  const open = dues.invoices.find(i => i.documentId === doc.documentId);
+  equal(open.outstanding, conv.body.gross - part, 'the invoice shows the rest as owed');
+  equal(dues.advancePaise, 0, 'and no advance beside it');
+
+  // A paid invoice named again is not paid twice: the rest is an advance.
+  const again = await oManager.post('/api/receipt-requests', {
+    kind: 'add', flatId: flat.id, amountPaise: conv.body.gross, receivedOn: '2026-11-14', method: 'neft',
+    instrumentRef: `NAMED2-${oStamp}`, reason: `Balance for ${invoiceNo}`,
+  });
+  equal((await oTreasurer.post(`/api/receipt-requests/${again.body.id}/decide`, { decision: 'approved' })).status, 200, 'approved');
+  const pay2 = (await oTreasurer.get('/api/payments')).body.payments.find(p => p.instrumentRef === `NAMED2-${oStamp}`);
+  equal(oCount(`SELECT COALESCE(sum(amount), 0) FROM receipt_allocations WHERE payment_id = '${pay2.id}' AND document_id = '${doc.documentId}';`), conv.body.gross - part, 'only what was still owed');
+  equal(oCount(`SELECT COALESCE(sum(amount), 0) FROM receipt_allocations WHERE payment_id = '${pay2.id}' AND document_id IS NULL;`), part, 'the rest is an advance');
+  // A number that is only the start of another is not a match.
+  const shorter = invoiceNo.replace(/\d$/, '');
+  const third = await oManager.post('/api/receipt-requests', {
+    kind: 'add', flatId: flat.id, amountPaise: 1_000, receivedOn: '2026-11-15', method: 'neft',
+    instrumentRef: `NAMED3-${oStamp}`, reason: `For ${shorter}9X`,
+  });
+  equal((await oTreasurer.post(`/api/receipt-requests/${third.body.id}/decide`, { decision: 'approved' })).status, 200, 'approved without a named invoice');
+});
+
 suite('tax invoice in the association format: B2B or B2C, GST above the exemption only, one gapless series');
 
 let grossC = 0;
@@ -6320,6 +6368,82 @@ await check('a short OPS_TOKEN closes only the ops door, never the app', async (
   equal(cfg.opsToken, null, 'not used');
   equal(cfg.opsAllowWrite, false, 'no writes');
   truthy(/at least 32/.test(cfg.opsTokenProblem ?? ''), 'the problem is named');
+});
+
+await check('receipts already recorded are moved onto the invoice their request names, and the flat owes the same', async () => {
+  // The MVRA state: a payment received before its bill became a tax invoice
+  // went oldest-first to an older bill (there, the opening arrears) and the
+  // rest sat as an advance.
+  const flatId = psql(`SELECT f.id FROM flats f WHERE f.society_id = '${oFixture.societyId}'
+       AND f.id NOT IN (SELECT flat_id FROM payments WHERE society_id = '${oFixture.societyId}')
+       AND f.id NOT IN (SELECT flat_id FROM billing_documents WHERE society_id = '${oFixture.societyId}'
+                         AND state NOT IN ('draft', 'cancelled'))
+     ORDER BY f.flat_no LIMIT 1;`).out;
+  truthy(flatId !== '', 'a flat with nothing paid or billed');
+  const owedOn = (ref) => oCount(`SELECT COALESCE(sum(debit - credit), 0) FROM journal_postings WHERE society_id = '${oFixture.societyId}' AND account_code = '1100' AND doc_ref = '${ref}';`);
+  const flatNo = psql(`SELECT flat_no FROM flats WHERE id = '${flatId}';`).out;
+  const flatOwes = () => oCount(`SELECT COALESCE(sum(debit - credit), 0) FROM journal_postings WHERE society_id = '${oFixture.societyId}' AND account_code = '1100' AND party = '${flatNo}';`);
+  const advance = () => oCount(`SELECT COALESCE(sum(credit - debit), 0) FROM journal_postings WHERE society_id = '${oFixture.societyId}' AND account_code = '2300' AND party = '${flatNo}';`);
+  const bill = async (period, convertOn) => {
+    const run = await oManager.post('/api/billing/run', { period, issuedOn: '2026-10-05', flatIds: [flatId] });
+    equal(run.status, 201, `run ${period} ${JSON.stringify(run.body).slice(0, 200)}`);
+    const doc = run.body.issued[0];
+    equal((await oTreasurer.post(`/api/billing/documents/${doc.documentId}/approve`, { on: '2026-10-05' })).status, 200, 'approved');
+    const conv = await oTreasurer.post(`/api/billing/documents/${doc.documentId}/convert`, { on: convertOn, because: 'manual' });
+    equal(conv.status, 200, `converted ${JSON.stringify(conv.body).slice(0, 200)}`);
+    return { documentId: doc.documentId, ...conv.body };
+  };
+  const older = await bill('Apr 2026', '2026-10-06');
+  const conv = await bill('May 2026', '2026-12-07');
+  const doc = { documentId: conv.documentId };
+  const obNo = older.taxInvoiceNo;
+  const obOwed = owedOn(obNo);
+  const extra = 50_000;
+  const amount = obOwed + extra;
+  // The named invoice takes what it owes, no more: the advance first.
+  const moved = Math.min(amount, conv.gross);
+  const fromAdv = Math.min(extra, moved);
+  const fromDoc = moved - fromAdv;
+  const made = await oManager.post('/api/receipt-requests', {
+    kind: 'add', flatId, amountPaise: amount, receivedOn: '2026-11-13', method: 'neft',
+    instrumentRef: `LEGACY-${oStamp}`, reason: 'Collection list',
+  });
+  equal((await oTreasurer.post(`/api/receipt-requests/${made.body.id}/decide`, { decision: 'approved' })).status, 200, 'approved the old way');
+  // The reason as the committee list gave it, as on the live records.
+  psql(`UPDATE receipt_requests SET reason = 'Oct 2026 CAM received as per committee collection list (${conv.taxInvoiceNo})' WHERE id = '${made.body.id}';`);
+  const payId = psql(`SELECT result_payment_id FROM receipt_requests WHERE id = '${made.body.id}';`).out;
+  equal(oCount(`SELECT COALESCE(sum(amount), 0) FROM receipt_allocations WHERE payment_id = '${payId}' AND document_id IS NULL;`), extra, 'the rest sat as an advance');
+  equal(owedOn(obNo), 0, 'and the older bill read as paid');
+  const owesBefore = flatOwes();
+  const entriesBefore = oCount(`SELECT count(*) FROM journal_entries WHERE society_id = '${oFixture.societyId}';`);
+
+  const body = (apply) => ({ method: 'POST', body: JSON.stringify({ societyId: oFixture.societyId, ...(apply ? { apply: true } : {}) }) });
+  const dry = await ops('/api/ops/settle-named-invoices', body(false));
+  equal(dry.status, 200, 'dry run');
+  const dryLine = (await dry.json()).lines.find(l => l.paymentId === payId);
+  equal(dryLine.outcome, 'would-move', 'it would move');
+  equal(dryLine.fromAdvance, fromAdv, 'the advance first');
+  equal(dryLine.fromDocuments[0]?.amount, fromDoc, 'then what went to the older bill');
+  equal(oCount(`SELECT count(*) FROM journal_entries WHERE society_id = '${oFixture.societyId}';`), entriesBefore, 'a dry run writes nothing');
+  equal((await ops('/api/ops/settle-named-invoices', body(true), 'nope')).status, 401, 'not without the token');
+
+  const done = await ops('/api/ops/settle-named-invoices', body(true));
+  equal(done.status, 200, 'applied');
+  const line = (await done.json()).lines.find(l => l.paymentId === payId);
+  equal(line.outcome, 'moved', 'moved');
+  equal(owedOn(conv.taxInvoiceNo), conv.gross - moved, 'the named invoice is paid');
+  equal(owedOn(obNo), fromDoc, 'the older bill owes again what was taken from it');
+  equal(advance(), extra - fromAdv, 'the advance is used');
+  equal(flatOwes(), owesBefore - fromAdv, 'the flat owes the same, less the advance now used');
+  equal(oCount(`SELECT COALESCE(sum(amount), 0) FROM receipt_allocations WHERE payment_id = '${payId}' AND document_id = '${doc.documentId}';`), moved, 'the receipt shows it against the invoice');
+  equal(oCount(`SELECT COALESCE(sum(amount), 0) FROM receipt_allocations WHERE payment_id = '${payId}';`), amount, 'and still adds up to the payment');
+  truthy(oCount(`SELECT count(*) FROM audit_log WHERE action = 'payment.settle-named' AND subject_id = '${payId}';`) === 1, 'audited');
+  const dues = (await oManager.get(`/api/flats/${flatId}/dues`)).body;
+  equal(dues.invoices.find(i => i.documentId === doc.documentId)?.outstanding ?? 0, conv.gross - moved, 'the portal reads the same');
+
+  const again = await ops('/api/ops/settle-named-invoices', body(true));
+  equal((await again.json()).lines.find(l => l.paymentId === payId).outcome, 'already-settled', 'a second run changes nothing');
+  equal(owedOn(obNo), fromDoc, 'still');
 });
 
 suite('consistency');

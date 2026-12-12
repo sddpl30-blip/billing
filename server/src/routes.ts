@@ -47,6 +47,7 @@ import { DEFAULT_QUICK_MESSAGES, composeHtml, composeText, dottedDate, finalNote
 import { alignDueDatesOnRelease, listDocuments, migrationApplied, periodBounds, runBilling } from './billing';
 import { cancellationCreditNote, generateDocument } from './documents';
 import { allocateNumber, lockFlatBalance } from './series';
+import { namedInvoice } from './settleNamed';
 import { settleAdvanceFor } from './advances';
 import { canonicalPeriod, isoDateInIndia } from '../../src/accounting/clock';
 import {
@@ -2199,11 +2200,13 @@ export function createRoutes(deps: RouteDependencies): RouteDefinition[] {
     if (decision === 'approved') {
       if (req.kind === 'add') {
         const flat = await tx.query<{ flat_no: string }>('SELECT flat_no FROM flats WHERE id = $1', [req.flat_id]);
+        const named = await namedInvoice(tx, principal.societyId, req.flat_id as string, req.reason);
         const done = await takePayment(tx, principal, {
           flatId: req.flat_id as string, flatNo: flat.rows[0].flat_no,
           amountPaise: Number(req.amount_paise), receivedOn: req.received_on as string, method: req.method as string,
           ...(req.instrument_ref === null ? {} : { instrumentRef: req.instrument_ref }),
           ...(req.bank_account_id === null ? {} : { bankAccountId: req.bank_account_id }),
+          ...(named === null ? {} : { againstDocumentId: named }),
         }, `receipt-request:${id}`, requestId);
         resultPaymentId = (done as { paymentId?: string }).paymentId ?? null;
         note = `Approved and recorded as ${(done as { receiptNo?: string }).receiptNo ?? 'a receipt'}.`;
