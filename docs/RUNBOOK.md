@@ -72,6 +72,13 @@ Both answer 404 until `OPS_TOKEN` is set.
   `"write": true` commits (needs `OPS_ALLOW_WRITE=true`); `"script": true` with
   write runs a multi-statement file such as `docs/neon/020-apply.sql`.
   Every write is in the audit trail as `ops.sql` with the statement.
+- `POST /api/ops/settle-named-invoices` — `{ "societyId": "..." }` is a dry
+  run: for each approved receipt request whose reason names a tax invoice of
+  the flat, what would move onto that invoice (from an older bill or the
+  advance). `"apply": true` (needs `OPS_ALLOW_WRITE=true`) makes the moves: one
+  balanced entry per payment dated the day of the correction, keyed so it is
+  never made twice, audited as `payment.settle-named`. Call again while
+  `remaining` is above 0. The flat's total owed does not change.
 
 To take the access away: delete `OPS_TOKEN` (or just `OPS_ALLOW_WRITE`) and
 redeploy.
