@@ -64,7 +64,11 @@ async function event(q: Queryable, orderId: string | null, kind: string, verifie
 
 export async function createOrder(
   pool: PgPool,
-  input: { societyId: string; flatId: string; userId: string; email: string; origin: string; consent: boolean; today: string },
+  input: {
+    societyId: string; flatId: string; userId: string; email: string; origin: string; consent: boolean; today: string;
+    /** A part payment; absent, the full dues. Never more than the dues, never under ₹1. */
+    amountPaise?: number;
+  },
 ): Promise<{ orderId: string; redirectUrl: string }> {
   if (!input.consent) throw badRequest('Please tick that you agree to the Terms and the Refund Policy.');
   const state = await payState(pool, { societyId: input.societyId, flatId: input.flatId, today: input.today });
@@ -73,6 +77,9 @@ export async function createOrder(
   if (!gateway.available) throw conflict(gateway.reason ?? 'Online payment is not available.');
   if (state.pending !== null) throw conflict('A payment is already being confirmed. Please do not pay again.');
   if (state.duePaise <= 0) throw badRequest('Nothing is due.');
+  const amountPaise = input.amountPaise ?? state.duePaise;
+  if (!Number.isInteger(amountPaise) || amountPaise < 100) throw badRequest('The amount must be at least ₹1.');
+  if (amountPaise > state.duePaise) throw badRequest(`Online, you can pay up to your dues, ${(state.duePaise / 100).toFixed(2)}.`);
   const open = await pool.query<{ n: string }>(
     `SELECT count(*)::text AS n FROM payment_orders WHERE flat_id = $1 AND state = 'pending' AND created_at > now() - interval '30 minutes'`,
     [input.flatId],
@@ -85,13 +92,13 @@ export async function createOrder(
   const orderId = (await pool.query<{ id: string }>(
     `INSERT INTO payment_orders (society_id, flat_id, merchant_txn_no, amount_paise, mode, consent_at, created_by)
      VALUES ($1,$2,$3,$4,$5, now(), $6) RETURNING id`,
-    [input.societyId, input.flatId, merchantTxnNo, state.duePaise, config.mode, input.userId],
+    [input.societyId, input.flatId, merchantTxnNo, amountPaise, config.mode, input.userId],
   )).rows[0].id;
 
   const email = bankSafeEmail(input.email, state.help.email === null ? null : bankSafeEmail(state.help.email, null));
   if (email === null) throw conflict('No e-mail address the bank will accept. Add a plain e-mail address to the account or the Society profile.');
   const result = await initiateSale(config, {
-    merchantTxnNo, amountPaise: state.duePaise,
+    merchantTxnNo, amountPaise,
     returnUrl: `${input.origin.replace(/\/$/, '')}/api/pay/online/return`,
     email, name: state.ownerName, note: `Flat ${state.flatNo}`,
   });

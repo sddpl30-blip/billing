@@ -6009,12 +6009,30 @@ await check('live: a member pays through the bank, and once the bank confirms it
   });
   delete process.env.ICICI_PG_AGG_ID;
   try {
-    const pay = (await resident.get('/api/pay')).body;
-    equal(pay.gateway.available, true, `offered to a member's flat in live ${JSON.stringify(pay.gateway)}`);
-    equal(pay.gateway.mode, 'live', 'live');
-    truthy(pay.duePaise > 0, `the flat owes something (${pay.duePaise})`);
-    const flatId = psql(`SELECT id FROM flats WHERE society_id = '${fixture.societyId}' AND flat_no = '${pay.flatNo}';`).out;
+    const pay0 = (await resident.get('/api/pay')).body;
+    equal(pay0.gateway.available, true, `offered to a member's flat in live ${JSON.stringify(pay0.gateway)}`);
+    equal(pay0.gateway.mode, 'live', 'live');
+    truthy(pay0.duePaise > 100, `the flat owes something (${pay0.duePaise})`);
+    const flatId = psql(`SELECT id FROM flats WHERE society_id = '${fixture.societyId}' AND flat_no = '${pay0.flatNo}';`).out;
     const receipts = () => oCount(`SELECT count(*) FROM payments WHERE flat_id = '${flatId}' AND method = 'online';`);
+    const signed0 = (f) => ({ ...f, secureHash: secureHash(f, KEY) });
+
+    // A part payment: ₹1, for a first live test. More than the dues, or under ₹1, is refused.
+    equal((await resident.post('/api/pay/online/order', { consent: true, amountPaise: pay0.duePaise + 100 })).status, 400, 'not more than the dues');
+    equal((await resident.post('/api/pay/online/order', { consent: true, amountPaise: 99 })).status, 400, 'not under ₹1');
+    const small = await resident.post('/api/pay/online/order', { consent: true, amountPaise: 100 });
+    equal(small.status, 200, `a ₹1 order ${JSON.stringify(small.body).slice(0, 200)}`);
+    equal(seen.filter(x => x.url.includes('initiateSale')).at(-1).fields.amount, '1.00', 'the bank is asked for ₹1');
+    const smallTxn = psql(`SELECT merchant_txn_no FROM payment_orders WHERE id = '${small.body.orderId}';`).out;
+    outcome.set(smallTxn, { txnStatus: 'SUC', amount: '1.00' });
+    await fetch(`${base}/api/pay/online/return`, {
+      method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(signed0({ merchantTxnNo: smallTxn, responseCode: '0000', amount: '1.00' })).toString(),
+    });
+    equal(oCount(`SELECT p.amount FROM payment_orders o JOIN payments p ON p.id = o.payment_id WHERE o.id = '${small.body.orderId}';`), 100, 'a ₹1 receipt');
+    const pay = (await resident.get('/api/pay')).body;
+    equal(pay.duePaise, pay0.duePaise - 100, 'the dues are ₹1 less');
+    seen.length = 0;
     const before = receipts();
 
     const r = await resident.post('/api/pay/online/order', { consent: true });

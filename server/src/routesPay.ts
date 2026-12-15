@@ -68,16 +68,17 @@ export function createPayRoutes(deps: { pool: PgPool; config: Config }): RouteDe
 
   const startOnline = route('POST', '/api/pay/online/order', async (ctx) => {
     const principal = who(ctx);
-    const input = ctx.body(v.object({ flatId: v.uuid().optional(), consent: v.boolean() }));
+    const input = ctx.body(v.object({ flatId: v.uuid().optional(), consent: v.boolean(), amountPaise: v.paise({ min: 100 }).optional() }));
     const flatId = flatOf(principal, input.flatId ?? null);
     const order = await createOrder(pool, {
       societyId: principal.societyId, flatId, userId: principal.userId, email: principal.email,
       origin, consent: input.consent, today: isoDateInIndia(),
+      ...(input.amountPaise === undefined ? {} : { amountPaise: input.amountPaise }),
     });
     await pool.transaction(tx => audit(tx, {
       societyId: principal.societyId, actorUser: principal.userId, actorLabel: principal.email,
       action: 'payment.online.start', subjectTable: 'payment_orders', subjectId: order.orderId,
-      detail: { flatId }, requestId: ctx.requestId,
+      detail: { flatId, amountPaise: input.amountPaise ?? null }, requestId: ctx.requestId,
     }));
     return ok(order);
   });

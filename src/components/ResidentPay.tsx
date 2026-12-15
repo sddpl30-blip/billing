@@ -156,7 +156,7 @@ export function ResidentPay({ client, onError }: { client: ApiClient; onError?: 
     setBusy(true);
     setProblem(null);
     try {
-      const r = await client.post<{ orderId: string; redirectUrl: string }>('/api/pay/online/order', { flatId: state.flatId, consent });
+      const r = await client.post<{ orderId: string; redirectUrl: string }>('/api/pay/online/order', { flatId: state.flatId, consent, amountPaise });
       window.location.assign(r.redirectUrl);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'The bank could not be reached. Please try again.';
@@ -330,16 +330,22 @@ export function ResidentPay({ client, onError }: { client: ApiClient; onError?: 
                         Bank test mode (UAT): the bank's test page, no real money moves.
                       </p>
                     )}
-                    <p className="text-[11px] text-[var(--mv-muted)]">The amount is your full dues, {rupees(state.duePaise)}, and cannot be changed on the bank's page.</p>
+                    <p className="text-[11px] text-[var(--mv-muted)]">
+                      You pay the amount above: your full dues are {rupees(state.duePaise)}, or less for a part payment (at least {'₹'}1).
+                      It cannot be changed on the bank's page.
+                    </p>
+                    {amountOk && amountPaise > state.duePaise && (
+                      <p role="alert" className="text-xs text-red-700">Online, you can pay up to your dues, {rupees(state.duePaise)}.</p>
+                    )}
                     <label className="flex items-start gap-2 text-xs">
                       <input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} className="mt-0.5 w-4 h-4 accent-[var(--mv-accent)]" />
                       <span>I agree to the <a href="/terms" target="_blank" rel="noopener" className="underline">Terms</a> and the{' '}
                         <a href="/refund-policy" target="_blank" rel="noopener" className="underline">Refund Policy</a>.</span>
                     </label>
                     {problem !== null && <p role="alert" className="text-xs text-red-700">{problem}</p>}
-                    <button type="button" disabled={!consent || busy} onClick={() => void startOnline()}
+                    <button type="button" disabled={!consent || busy || !amountOk || amountPaise > state.duePaise} onClick={() => void startOnline()}
                       className="w-full min-h-[56px] rounded-xl bg-[var(--mv-accent)] text-white text-lg font-bold disabled:opacity-50">
-                      {busy ? 'Opening the bank…' : `Pay ${rupees(state.duePaise)} online`}
+                      {busy ? 'Opening the bank…' : `Pay ${amountOk ? rupees(amountPaise) : ''} online`}
                     </button>
                   </div>
                 )}
