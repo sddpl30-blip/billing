@@ -7,8 +7,9 @@
  *   ICICI_PG_MID      merchant id
  *   ICICI_PG_AGG_ID   aggregator id
  *   ICICI_PG_KEY      secure key (HMAC)
- *   ICICI_PG_URL      base, default https://pgpayuat.icici.bank.in (UAT)
- *   ICICI_PG_MODE     'uat' (default). 'live' is refused until it is built.
+ *   ICICI_PG_URL      the bank's host; optional (UAT https://pgpayuat.icici.bank.in,
+ *                     live https://pgpay.icici.bank.in). Any path given is ignored.
+ *   ICICI_PG_MODE     'uat' (default) or 'live' (real money; see onlinePay.ts).
  *
  * Follows ICICI's "Initiate Sale & Transaction APIs (UAT)" and the Gateway
  * Interface Specification v0.4: initiateSale (JSON, hash in the body),
@@ -35,7 +36,13 @@ export function gatewayConfig(env: Record<string, string | undefined> = process.
   const key = (env.ICICI_PG_KEY ?? '').trim();
   if (merchantId === '' || key === '') return null;
   const mode = (env.ICICI_PG_MODE ?? 'uat').trim() === 'live' ? 'live' : 'uat';
-  const baseUrl = ((env.ICICI_PG_URL ?? '').trim() || 'https://pgpayuat.icici.bank.in').replace(/\/$/, '');
+  // Only the host is used: the path is the code's (UAT /tsp/pg/api, live
+  // /pg/api). A full API address pasted from the bank's mail works the same.
+  const rawUrl = (env.ICICI_PG_URL ?? '').trim();
+  let baseUrl = mode === 'live' ? 'https://pgpay.icici.bank.in' : 'https://pgpayuat.icici.bank.in';
+  if (rawUrl !== '') {
+    baseUrl = /^https?:\/\/[^/?#]+/i.exec(rawUrl)?.[0] ?? rawUrl.replace(/\/$/, '');
+  }
   return { merchantId, aggregatorId, key, mode, baseUrl, apiRoot: `${baseUrl}${mode === 'live' ? '/pg/api' : '/tsp/pg/api'}` };
 }
 

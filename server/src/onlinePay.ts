@@ -7,10 +7,17 @@
  * prompt: its signature is checked and stored, and then the bank's status
  * API is asked what really happened. One order changes state once.
  *
- * UAT only for now. In UAT the gateway is open to the demo flat DEMO-1
- * alone, and an order never becomes a receipt: test money must not reach
- * the books. Live mode (receipt, e-mail, refund) is the next step, built and
- * switched on only after the UAT results and the Secretary's "go live".
+ * In UAT the gateway is open to the demo flat DEMO-1 alone, and an order
+ * never becomes a receipt: test money must not reach the books.
+ *
+ * Live (ICICI_PG_MODE=live): open to every member's flat except DEMO-1. Once
+ * the bank's status API confirms the payment, for the order's amount, it is
+ * taken into the books at once as a receipt (method "online"), against the
+ * flat's oldest dues, exactly as a receipt entered on the payment screen:
+ * the proforma it pays becomes a tax invoice, and the member's portal shows
+ * it paid. The bank's word is the check here, so there is no second person:
+ * the receipt is posted under the member who paid. One order makes one
+ * receipt, however often the bank or the payer comes back.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -19,6 +26,8 @@ import { badRequest, conflict, notFound } from './http';
 import { bankSafeEmail, gatewayConfig, hashMatches, initiateSale, outcomeOf, statusCheck, type GatewayConfig, type GatewayOutcome } from './iciciPg';
 import { payState } from './residentPay';
 import { migrationApplied } from './billing';
+import { takePayment } from './takePayment';
+import { isoDateInIndia } from '../../src/accounting/clock';
 
 export interface GatewayAvailability {
   readonly available: boolean;
@@ -33,7 +42,10 @@ export async function gatewayFor(q: Queryable, flatNo: string): Promise<GatewayA
   if (!(await migrationApplied(q, '018_payment_orders.sql'))) {
     return { available: false, mode: config.mode, reason: 'Database migration 018 is not applied.' };
   }
-  if (config.mode === 'live') return { available: false, mode: 'live', reason: 'Live online payment is not switched on yet.' };
+  if (config.mode === 'live') {
+    if (flatNo === 'DEMO-1') return { available: false, mode: 'live', reason: 'The demo flat cannot pay with real money.' };
+    return { available: true, mode: 'live', reason: null };
+  }
   if (flatNo !== 'DEMO-1') return { available: false, mode: 'uat', reason: 'In bank testing (UAT) only the demo flat can pay online.' };
   return { available: true, mode: 'uat', reason: null };
 }
@@ -127,7 +139,11 @@ export async function refreshOrder(pool: PgPool, orderId: string): Promise<void>
   const order = (await pool.query<{ merchant_txn_no: string; state: string; amount_paise: string }>(
     'SELECT merchant_txn_no, state, amount_paise::text FROM payment_orders WHERE id = $1', [orderId],
   )).rows[0];
-  if (order === undefined || (order.state !== 'pending' && order.state !== 'created')) return;
+  if (order === undefined) return;
+  // Confirmed before but not booked (the booking failed after the bank said
+  // yes): book it now. Booking is once per order, so this is safe to repeat.
+  if (order.state === 'success') { await bookSafely(pool, orderId); return; }
+  if (order.state !== 'pending' && order.state !== 'created') return;
   const status = await statusCheck(config, order.merchant_txn_no);
   await event(pool, orderId, 'status', status.verified, status.error === null ? status.fields : { error: status.error });
   // The amount the bank reports must be the order's. A mismatch is kept as an
@@ -138,6 +154,49 @@ export async function refreshOrder(pool: PgPool, orderId: string): Promise<void>
     return;
   }
   await settle(pool, orderId, status.outcome, status.fields);
+  if (status.outcome === 'success') await bookSafely(pool, orderId);
+}
+
+/** Books a confirmed order; a failure is kept on the order's record for the office, never lost. */
+async function bookSafely(pool: PgPool, orderId: string): Promise<void> {
+  try {
+    await bookOnlineReceipt(pool, orderId);
+  } catch (err) {
+    await event(pool, orderId, 'status', false, { bookingFailed: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+/**
+ * A confirmed live order, taken into the books once. Locks the order row, so
+ * the payer's return and the bank's advice arriving together make one receipt.
+ * Quiet for a UAT order, one not confirmed, or one already booked.
+ */
+export async function bookOnlineReceipt(pool: PgPool, orderId: string): Promise<string | null> {
+  return pool.transaction(async (tx) => {
+    const order = (await tx.query<{
+      society_id: string; flat_id: string; flat_no: string; amount_paise: string; mode: string; state: string;
+      payment_id: string | null; merchant_txn_no: string; gateway_txn_id: string | null;
+      created_by: string | null; email: string | null;
+    }>(
+      `SELECT o.society_id, o.flat_id, f.flat_no, o.amount_paise::text, o.mode, o.state, o.payment_id,
+              o.merchant_txn_no, o.gateway_txn_id, o.created_by, u.email
+         FROM payment_orders o JOIN flats f ON f.id = o.flat_id LEFT JOIN users u ON u.id = o.created_by
+        WHERE o.id = $1 FOR UPDATE OF o`,
+      [orderId],
+    )).rows[0];
+    if (order === undefined || order.mode !== 'live' || order.state !== 'success' || order.payment_id !== null) return null;
+    const receipt = await takePayment(tx, {
+      societyId: order.society_id,
+      userId: order.created_by as string,
+      email: `${order.email ?? 'member'} (paid online, ICICI)`,
+    }, {
+      flatId: order.flat_id, flatNo: order.flat_no, amountPaise: Number(order.amount_paise),
+      receivedOn: isoDateInIndia(), method: 'online',
+      instrumentRef: order.gateway_txn_id ?? order.merchant_txn_no,
+    }, `online:${order.merchant_txn_no}`, `online:${orderId}`);
+    await tx.query('UPDATE payment_orders SET payment_id = $2, updated_at = now() WHERE id = $1', [orderId, receipt.paymentId]);
+    return receipt.paymentId;
+  });
 }
 
 /** The payer comes back from the bank's page (a form POST). Returns the order to show. */

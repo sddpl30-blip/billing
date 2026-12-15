@@ -5971,6 +5971,102 @@ await check('the demo flat pays through the bank in UAT: signed request, status 
   equal((await resident.get('/api/pay')).body.gateway.available, false, 'unconfigured: not offered');
 });
 
+await check('live: a member pays through the bank, and once the bank confirms it the receipt is in the books, once', async () => {
+  const { createServer } = await import('node:http');
+  const { secureHash, gatewayConfig } = await import('../.server-build/server/src/iciciPg.js');
+  const pasted = gatewayConfig({ ICICI_PG_MID: '1', ICICI_PG_KEY: 'k', ICICI_PG_MODE: 'live', ICICI_PG_URL: 'https://pgpay.icici.bank.in/pg/api/v2/initiateSale' });
+  equal(pasted.apiRoot, 'https://pgpay.icici.bank.in/pg/api', 'a full address pasted from the bank works: only the host is used');
+  equal(gatewayConfig({ ICICI_PG_MID: '1', ICICI_PG_KEY: 'k', ICICI_PG_MODE: 'live' }).apiRoot, 'https://pgpay.icici.bank.in/pg/api', 'live defaults to the production host');
+  equal(gatewayConfig({ ICICI_PG_MID: '1', ICICI_PG_KEY: 'k' }).apiRoot, 'https://pgpayuat.icici.bank.in/tsp/pg/api', 'UAT stays the default');
+
+  const KEY = 'live-test-key-not-real';
+  const seen = [];
+  const outcome = new Map();
+  const bank = createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      const fields = req.url.includes('initiateSale') ? JSON.parse(body) : Object.fromEntries(new URLSearchParams(body));
+      seen.push({ url: req.url, fields });
+      let reply;
+      if (fields.secureHash !== secureHash(fields, KEY)) reply = { responseCode: 'P1006', respDescription: 'Invalid secure hash' };
+      else if (req.url.includes('initiateSale')) reply = { responseCode: 'R1000', redirectURI: 'https://bank.example/pay', tranCtx: `ctx-${fields.merchantTxnNo}` };
+      else {
+        const o = outcome.get(fields.merchantTxnNo) ?? { txnStatus: 'PEN', amount: '0.00' };
+        reply = { responseCode: '0000', merchantTxnNo: fields.merchantTxnNo, txnID: `LT${fields.merchantTxnNo}`, txnStatus: o.txnStatus,
+          txnResponseCode: o.txnStatus === 'SUC' ? '0000' : '0039', amount: o.amount };
+        reply.secureHash = secureHash(reply, KEY);
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(reply));
+    });
+  });
+  await new Promise(r => bank.listen(0, '127.0.0.1', r));
+  const saved = { ...process.env };
+  Object.assign(process.env, {
+    ICICI_PG_MID: '100000000574399', ICICI_PG_KEY: KEY,
+    ICICI_PG_URL: `http://127.0.0.1:${bank.address().port}`, ICICI_PG_MODE: 'live',
+  });
+  delete process.env.ICICI_PG_AGG_ID;
+  try {
+    const pay = (await resident.get('/api/pay')).body;
+    equal(pay.gateway.available, true, `offered to a member's flat in live ${JSON.stringify(pay.gateway)}`);
+    equal(pay.gateway.mode, 'live', 'live');
+    truthy(pay.duePaise > 0, `the flat owes something (${pay.duePaise})`);
+    const flatId = psql(`SELECT id FROM flats WHERE society_id = '${fixture.societyId}' AND flat_no = '${pay.flatNo}';`).out;
+    const receipts = () => oCount(`SELECT count(*) FROM payments WHERE flat_id = '${flatId}' AND method = 'online';`);
+    const before = receipts();
+
+    const r = await resident.post('/api/pay/online/order', { consent: true });
+    equal(r.status, 200, `order ${JSON.stringify(r.body).slice(0, 200)}`);
+    const init = seen.find(x => x.url.includes('initiateSale'));
+    equal(init.url, '/pg/api/v2/initiateSale', 'the production path');
+    equal(init.fields.aggregatorID, undefined, 'no aggregator id when none is set');
+    const txn = psql(`SELECT merchant_txn_no FROM payment_orders WHERE id = '${r.body.orderId}';`).out;
+    const amount = (pay.duePaise / 100).toFixed(2);
+    equal(init.fields.amount, amount, 'the amount is what the flat owes');
+
+    // Before the bank confirms, nothing is in the books.
+    outcome.set(txn, { txnStatus: 'PEN', amount });
+    equal((await resident.get(`/api/pay/online/orders/${r.body.orderId}`)).body.state, 'pending', 'pending');
+    equal(receipts(), before, 'no receipt while pending');
+
+    outcome.set(txn, { txnStatus: 'SUC', amount });
+    const signed = (f) => ({ ...f, secureHash: secureHash(f, KEY) });
+    const back = await fetch(`${base}/api/pay/online/return`, {
+      method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(signed({ merchantTxnNo: txn, responseCode: '0000', amount })).toString(),
+    });
+    equal(back.status, 303, 'the payer is sent on');
+    equal(receipts(), before + 1, 'one receipt, on the bank\'s word');
+    const paymentId = psql(`SELECT payment_id FROM payment_orders WHERE id = '${r.body.orderId}';`).out;
+    truthy(paymentId !== '', 'the order names its receipt');
+    equal(oCount(`SELECT amount FROM payments WHERE id = '${paymentId}';`), pay.duePaise, 'for the amount paid');
+    equal(psql(`SELECT instrument_ref FROM payments WHERE id = '${paymentId}';`).out, `LT${txn}`, 'with the bank reference');
+    const paidDocs = psql(`SELECT string_agg(document_id::text, ',') FROM receipt_allocations WHERE payment_id = '${paymentId}' AND document_id IS NOT NULL;`).out.split(',');
+    equal(oCount(`SELECT count(*) FROM receipt_allocations WHERE payment_id = '${paymentId}' AND document_id IS NULL;`), 0, 'all of it went to the bills owed, none to advance');
+    const after = (await resident.get('/api/pay')).body;
+    truthy(!after.items.some(i => paidDocs.includes(i.documentId)), 'the bills it paid are no longer shown as owed');
+    truthy(paidDocs.every(id => psql(`SELECT state FROM billing_documents WHERE id = '${id}';`).out === 'tax-invoice'), 'a proforma it paid became a tax invoice');
+
+    // The bank's advice and a second return arrive too: still one receipt.
+    await fetch(`${base}/api/pay/online/advice`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(signed({ merchantTxnNo: txn, responseCode: '0000', amount })),
+    });
+    await resident.get(`/api/pay/online/orders/${r.body.orderId}`);
+    equal(receipts(), before + 1, 'never twice');
+    const view = (await resident.get(`/api/pay/online/orders/${r.body.orderId}`)).body;
+    equal(view.state, 'success', 'the screen says paid');
+    equal(view.mode, 'live', 'live');
+  } finally {
+    for (const k of ['ICICI_PG_MID', 'ICICI_PG_AGG_ID', 'ICICI_PG_KEY', 'ICICI_PG_URL', 'ICICI_PG_MODE']) {
+      if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    }
+    bank.close();
+  }
+});
+
 suite('re-issuing a month of tax invoices with the corrected address');
 
 await check('old invoices are cancelled with credit notes and issued again under new numbers, same amounts, payments carried over, nothing e-mailed; a sample changes nothing', async () => {
