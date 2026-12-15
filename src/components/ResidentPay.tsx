@@ -446,7 +446,7 @@ export function ResidentPay({ client, onError }: { client: ApiClient; onError?: 
                       <span><strong>Payment received</strong>: {rupees(order.amountPaise)}. Thank you.</span>
                     </p>
                     <p className="text-xs text-[var(--mv-muted)]">Reference {order.merchantTxnNo}{order.gatewayTxnId === null ? '' : `, bank reference ${order.gatewayTxnId}`}.
-                      {order.mode === 'uat' ? ' Bank test mode: no real money moved and nothing is recorded in the accounts.' : ' The receipt is e-mailed to you.'}</p>
+                      {order.mode === 'uat' ? ' Bank test mode: no real money moved and nothing is recorded in the accounts.' : ' It is recorded in the society\'s accounts and your dues above are updated.'}</p>
                   </>
                 ) : (
                   <>
